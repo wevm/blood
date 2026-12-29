@@ -176,6 +176,14 @@ priv fn unit_fn_head(f: BirFunction) -> BirFunction {
     }
 }
 
+/// Whether `f` may take a computed jump: an optimized native body that LLVM need not inline and that
+/// counts no steps, budget or contracts between instructions.
+priv fn unit_threads_dispatch(input: UnitInput, f: BirFunction, target: LlvmTarget) -> bool {
+    input.optimized && input.steps is .Off && !input.monotonic_contracts && !target_is_wasm(target)
+        && !f.always_inline && !f.inline_hint && f.budget is .None && !f.signal_safe
+        && f.wired.len() == 0 && f.call_caps.len() == 0
+}
+
 /// `emit_fn_unit_in_shard` once every leaf of `input` is cut for `target`. The body moves out of
 /// `input.function`, which keeps only its head (`unit_fn_head`), and the type, struct, enum and
 /// runtime tables move into the unit's module (`unit_input_module_owned`).
@@ -189,6 +197,7 @@ priv fn emit_unit_on_target(
     let head = unit_fn_head(input.function)
     let f = std.mem.replace<BirFunction>(mut input.function, move head)
     prune_target_blocks(mut f, input.types, target, input.target)?
+    let dispatch = if unit_threads_dispatch(input, f, target) { thread_dispatch(mut f, input.types) } else { Option<ThreadedDispatch>.None }
     let self_def = f.def
     let self_called = fn_calls_def(f, self_def)
     if !self_called {
@@ -224,7 +233,7 @@ priv fn emit_unit_on_target(
     let em = try {
         emit_unit_body_in(
             input, move f, m, mut e, target, callee_clean,
-            move callee_with_cap, move callee_switch_inline, native_checks, mut shard_glue,
+            move callee_with_cap, move callee_switch_inline, native_checks, dispatch, mut shard_glue,
         )?
     } catch {
         Malformed { at } => { finish_shard_metadata(mut shard_md, mut e.md, .Rollback); fail Malformed { at } }
@@ -239,8 +248,8 @@ priv fn emit_unit_on_target(
 /// shard-scoped metadata (`emit_unit_on_target`).
 /// `f` is the unit's function cut for `target` (`input.function` may hold only its `unit_fn_head`),
 /// `callee_clean` each callee's `clean_buf_params` by def, `callee_with_cap` each callee proved
-/// `with_capacity_empty` by def, and `native_checks` whether the uncut body runs a native test
-/// check (`has_native_checks`).
+/// `with_capacity_empty` by def, `native_checks` whether the uncut body runs a native test
+/// check (`has_native_checks`), and `dispatch` the switch block `thread_dispatch` made in `f`.
 priv fn emit_unit_body_in(
     input: UnitInput,
     move f: BirFunction,
@@ -251,6 +260,7 @@ priv fn emit_unit_body_in(
     move callee_with_cap: Vec<u32>,
     move callee_switch_inline: Vec<u32>,
     native_checks: bool,
+    dispatch: Option<ThreadedDispatch>,
     mut shard_glue: Set<str>,
 ) -> UnitEmission fails { Malformed, BodyGap } {
     reset_type_tracking(mut e.memo, TypeTracking.On)
@@ -339,6 +349,8 @@ priv fn emit_unit_body_in(
             spin_loop_hint: unit_name_is_spin_loop_hint(input.self_sym.unit_name),
             frame_addr_def: unit_frame_address_def(input.callees),
             check_mode: if unit_name_is_test_skip(input.self_sym.unit_name) { .Skip } else { .Assert },
+            // A twin is a second copy of the body, which would need a table of its own.
+            dispatch: if cdec.self_decision is .None { dispatch } else { .None },
         },
         key: SymbolHash { a: 0, b: 0, c: 0, d: 0 }, steps: eff_steps, ops, scan,
         linkage: if spec { .Internal } else { run_linkage },

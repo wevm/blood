@@ -1,0 +1,91 @@
+/// Threaded dispatch (`unit/dispatch.blood`): which loops get a jump per arm, and that each arm
+/// keeps its own jump through LLVM.
+namespace compiler
+
+@derive(Copy)
+priv enum DspShape { Interp, CondLoop, WordDiscr }
+
+priv fn dsp_const(dst: u32, bits: u64) -> BirInst { quiet_inst(.Const { dst, value: .Scalar { scalar: .U8, bits } }) }
+
+/// `fn run(x: u8) -> u8 { loop { let op = x; match op { 0 => x = 1, 1 => x = 2, .. } }; 0 }` with
+/// `arms` arms, plus one arm that returns. Every arm jumps to a shared latch, as after a `match`.
+/// `CondLoop` leaves the loop on a parameter, and `WordDiscr` switches on a `u64`.
+priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
+    let m = empty_module()
+    m.refs = [tcallee(0x7F01)]
+    m.types = [ty_scalar(.U8), .Bool, ty_scalar(.U64)]
+    let wide = shape is .WordDiscr
+    let slots: Vec<BirSlot> = [
+        jt_test_slot(0, "x", 0, .ParamValue), jt_test_slot(1, "go", 1, .ParamValue), jt_test_slot(2, "op", 0, .Local),
+    ]
+    let params: Vec<BirParam> = [
+        BirParam { name: "x", slot: 0, ty: 0, convention: .Read }, BirParam { name: "go", slot: 1, ty: 1, convention: .Read },
+    ]
+    // r0 loop condition, r1 x, r2 op, r3 op as u64, r4 the return value, r5.. one per arm.
+    let reg_types: Vec<u32> = [1, 0, 0, 2, 0]
+    let first_arm: u32 = 5
+    let latch = first_arm + arms
+    let cond = if shape is .CondLoop { jt_load(0, 1) } else { quiet_inst(.Const { dst: 0, value: .Bool { value: true } }) }
+    let decode: Vec<BirInst> = [jt_load(1, 0), jt_store(2, 1), jt_load(2, 2)]
+    if wide { decode.push(quiet_inst(.Cast { dst: 3, src_ty: 0, dst_ty: 2, kind: .IntExtendUnsigned, src: 2 })) }
+    let cases: Vec<BirSwitchCase> = [BirSwitchCase { case: i.to_u64(), block: first_arm + i } for i in 0..arms]
+    let discr_ty: BirScalar = if wide { .U64 } else { .U8 }
+    let blocks: Vec<BirBlock> = [
+        quiet_block(0, [], .Jump { target: 1 }),
+        quiet_block(1, [cond], .Branch { cond: 0, then_bb: 2, else_bb: 3, weights: .None }),
+        quiet_block(2, decode, .Switch { discr: if wide { 3 } else { 2 }, discr_ty, cases, default_bb: 4 }),
+        quiet_block(3, [], .Jump { target: 4 }),
+        quiet_block(4, [dsp_const(4, 0)], .Return { value: 4, origin: .None }),
+    ]
+    for i in 0..arms {
+        reg_types.push(0)
+        blocks.push(quiet_block(first_arm + i, [dsp_const(5 + i, i.to_u64() * 3 + 1), jt_store(0, 5 + i)], .Jump { target: latch }))
+    }
+    blocks.push(quiet_block(latch, [], .Jump { target: 1 }))
+    jt_wrap_fn(m, params, slots, reg_types, blocks)
+}
+
+priv fn dsp_unit_for(shape: DspShape, arms: u32, target: str) -> str fails { Malformed, BodyGap } {
+    let w = BirWire { target: target.clone(), entry_abi: .Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: dsp_module(shape, arms), library: .None }
+    emit_fn_unit(fixture_unit_input(w, 0, .Off, false)?)?
+}
+
+priv const DSP_LINUX: str = "x86_64-unknown-linux-gnu"
+
+test "dispatch: every arm of a byte match in a while-true loop decodes and dispatches itself" {
+    let ir = dsp_unit_for(.Interp, 12, DSP_LINUX)?
+    assert std.text.count(ir, "indirectbr ") == 1
+    assert std.text.count(ir, "switch ") == 0
+    assert ir.contains(" = internal unnamed_addr constant [256 x ptr] [ptr blockaddress(")
+    // The twelve arms and the first entry each leave through their own opaque copy of the opcode.
+    assert std.text.count(ir, "call i8 asm \"\", \"=r,0\"") == 13 + 1
+}
+
+test "dispatch: loops of other shapes keep their one switch" {
+    for (shape, arms) in [(DspShape.CondLoop, 12u32), (.WordDiscr, 12u32), (.Interp, 7u32)] {
+        let ir = dsp_unit_for(shape, arms, DSP_LINUX)?
+        assert !ir.contains("indirectbr") && !ir.contains("blockaddress") && !ir.contains(" asm ")
+        assert std.text.count(ir, "switch ") == 1
+    }
+    let stepped = tf_emit_caller(dsp_module(.Interp, 12), .Shared)?
+    assert std.text.count(stepped, "switch ") == 1
+}
+
+test "dispatch: wasm has no computed jump, so the switch stays" {
+    let ir = dsp_unit_for(.Interp, 12, "wasm32-unknown-unknown")?
+    assert !ir.contains("indirectbr") && !ir.contains(" asm ")
+    assert std.text.count(ir, "switch ") == 1
+}
+
+test "dispatch: LLVM keeps one indirect jump for each arm" {
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc.len > 0
+        for triple in [DSP_LINUX, "aarch64-unknown-linux-gnu"] {
+            let ir = dsp_unit_for(.Interp, 12, triple)?
+            let asm = simd_compile_asm(cc, "dispatch", triple, ["-O3"], ir)?
+            let jumps = std.text.count(asm, if triple == DSP_LINUX { "jmpq\t*" } else { "\tbr\tx" })
+            assert jumps >= 12
+        }
+    }
+}

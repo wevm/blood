@@ -1,0 +1,381 @@
+/// Threaded dispatch for interpreter loops, run by `llvm_unit.blood` on a unit's own body.
+///
+/// `while true { let op = code[pc]; match op { .. } }` lowers to one switch every arm jumps back to.
+/// LLVM emits one indirect jump for it, so the CPU predicts every opcode from one branch site.
+/// [[thread_dispatch]] copies the blocks from the loop header down to the switch (the decode path)
+/// onto the end of each arm, and moves the switch into a block of its own that reads the opcode from
+/// a slot. `push_dispatch_jump` and `push_dispatch_table` then lower that block to an `indirectbr`,
+/// which LLVM's tail duplicator copies into each arm: one jump per arm.
+namespace compiler
+
+/// The block holding a threaded switch and the slot its discriminant arrives in.
+@derive(Copy)
+pub struct ThreadedDispatch { pub block: u32, pub slot: u32 }
+
+/// Fewer arms than this fit a compare chain or predict well from one site.
+priv const DISPATCH_MIN_CASES: u64 = 8u64
+/// Fewer jumps back than this leave nothing to split.
+priv const DISPATCH_MIN_SOURCES: u64 = 4u64
+/// Longest decode path to copy, in instructions.
+priv const DISPATCH_MAX_PATH: u64 = 64u64
+/// Longest shared arm tail (`pc += 1`) to copy ahead of the decode path, in instructions.
+priv const DISPATCH_MAX_JOIN: u64 = 8u64
+/// Most instructions the copies may add to one function.
+priv const DISPATCH_MAX_COPIED: u64 = 16384u64
+/// Most (source, case) pairs. Each becomes a CFG edge once LLVM copies the jump into every source,
+/// and its block placement takes about 10 s at this many.
+priv const DISPATCH_MAX_EDGES: u64 = 131072u64
+priv const DISPATCH_NO_BLOCK: u32 = std.u32.MAX
+
+/// Each block's incoming edge count and its last predecessor.
+priv struct DispatchPreds { count: Vec<u32>, from: Vec<u32> }
+
+/// What to copy: `path` runs from the loop header to the switch block, `joins[b]` is the block a
+/// shared arm tail `b` jumps to (`DISPATCH_NO_BLOCK` for any other block), and `sources` are the
+/// blocks that end by jumping to the header or to a join.
+priv struct DispatchPlan { path: Vec<u32>, joins: Vec<u32>, sources: Vec<u32> }
+
+priv fn dispatch_preds(f: BirFunction) -> DispatchPreds {
+    let nb = f.blocks.len()
+    let preds = DispatchPreds { count: Vec.filled(nb, 0u32), from: Vec.filled(nb, DISPATCH_NO_BLOCK) }
+    let succs: Vec<u32> = []
+    for b in 0..nb {
+        succs.clear()
+        term_push_succs(f.blocks[b].term, mut succs)
+        for s in succs {
+            preds.count[s.to_u64()] += 1
+            preds.from[s.to_u64()] = b.to_u32()
+        }
+    }
+    preds
+}
+
+/// Whether every block and slot sits at its own id and the solved ownership covers each instruction.
+priv fn dispatch_ids_dense(f: BirFunction, own: FnOwnership) -> bool {
+    if own.blocks.len() != f.blocks.len() || own.slots.len() != f.slots.len() || own.regs.len() != f.reg_types.len() { return false }
+    for b in 0..f.blocks.len() {
+        if f.blocks[b].id.to_u64() != b || own.blocks[b].insts.len() != f.blocks[b].insts.len() { return false }
+        if own.blocks[b].entry.len() != f.slots.len() { return false }
+    }
+    for s in 0..f.slots.len() { if f.slots[s].id.to_u64() != s { return false } }
+    true
+}
+
+/// Whether `block` leaves only for `next`: a jump, or a branch on a constant `true` (`while true`).
+priv fn dispatch_falls_to(block: BirBlock, next: u32) -> bool {
+    match block.term {
+        .Jump { target } => target == next
+        .Branch { cond, then_bb, else_bb, .. } => then_bb == next && else_bb != next && for inst in block.insts {
+            if inst.op is .Const { dst, value: .Bool { value: true } } && dst == cond { break true }
+        } else { false }
+        _ => false
+    }
+}
+
+/// The blocks from the loop header down to switch block `at`, or `None` when a conditional exit or
+/// the function entry comes first.
+priv fn dispatch_path(f: BirFunction, preds: DispatchPreds, at: u32) -> Option<Vec<u32>> {
+    let up: Vec<u32> = [at]
+    let cur = at
+    let insts = f.blocks[at.to_u64()].insts.len()
+    while preds.count[cur.to_u64()] == 1 {
+        let p = preds.from[cur.to_u64()]
+        insts += f.blocks[p.to_u64()].insts.len() + 1u64
+        if p == at || insts > DISPATCH_MAX_PATH || !dispatch_falls_to(f.blocks[p.to_u64()], cur) { return .None }
+        up.push(p)
+        cur = p
+    }
+    if cur == 0 || preds.count[cur.to_u64()] == 0 || insts > DISPATCH_MAX_PATH { return .None }
+    let n = up.len()
+    .Some([up[n - 1u64 - i] for i in 0..n])
+}
+
+/// Blocks reachable from `at`.
+priv fn dispatch_reach(f: BirFunction, at: u32) -> Vec<bool> {
+    let seen: Vec<bool> = Vec.filled(f.blocks.len(), false)
+    let work: Vec<u32> = [at]
+    seen[at.to_u64()] = true
+    let succs: Vec<u32> = []
+    let done: u64 = 0
+    while done < work.len() {
+        succs.clear()
+        term_push_succs(f.blocks[work[done].to_u64()].term, mut succs)
+        for s in succs {
+            if !seen[s.to_u64()] { seen[s.to_u64()] = true; work.push(s) }
+        }
+        done += 1
+    }
+    seen
+}
+
+/// The plan for the switch in block `at`, or `None` when its loop is not a dispatch loop.
+priv fn dispatch_plan(f: BirFunction, preds: DispatchPreds, at: u32) -> Option<DispatchPlan> {
+    let .Some(path) = dispatch_path(f, preds, at) else { return .None }
+    let header = path[0]
+    let nb = f.blocks.len()
+    let in_loop = dispatch_reach(f, at)
+    if !in_loop[header.to_u64()] { return .None }
+    let on_path: Vec<bool> = Vec.filled(nb, false)
+    for b in path { on_path[b.to_u64()] = true }
+    let joins: Vec<u32> = Vec.filled(nb, DISPATCH_NO_BLOCK)
+    let grew = true
+    while grew {
+        grew = false
+        for b in 0..nb {
+            if !in_loop[b] || on_path[b] || joins[b] != DISPATCH_NO_BLOCK || preds.count[b] < 2 { continue }
+            if f.blocks[b].insts.len() > DISPATCH_MAX_JOIN { continue }
+            let .Jump { target } = f.blocks[b].term else { continue }
+            if target == header || joins[target.to_u64()] != DISPATCH_NO_BLOCK { joins[b] = target; grew = true }
+        }
+    }
+    let sources: Vec<u32> = []
+    for b in 0..nb {
+        if !in_loop[b] || on_path[b] { continue }
+        let .Jump { target } = f.blocks[b].term else { continue }
+        if target == header || joins[target.to_u64()] != DISPATCH_NO_BLOCK { sources.push(b.to_u32()) }
+    }
+    if sources.len() < DISPATCH_MIN_SOURCES { return .None }
+    .Some(DispatchPlan { path, joins, sources })
+}
+
+/// Ops whose lowering depends only on their operands, so a copy on another edge means the same.
+priv fn dispatch_op_copies(op: BirOp) -> bool {
+    match op {
+        .Const | .Copy | .Unary | .Binary | .Cast | .MathUnary | .LoadConstDef | .StrConst
+        | .ExtractField | .ExtractEnumTag | .ExtractEnumField | .ReadRecTag | .MakeTuple | .MakeStruct
+        | .LoadPlace | .StorePlace | .TakeSlot | .CheckBounds | .LendPlace
+        | .StrLen | .StrByte | .LoadLe | .SliceLen | .SliceSub | .BufLen | .BufGet | .BufSlice
+        | .RtLoadU8 | .RtLoadU64 | .RtSlicePtr | .RtBindBorrow | .Call => true
+        _ => false
+    }
+}
+
+/// Ownership rows a copy may repeat: loads, stores and loan bookkeeping, but no drop or edit.
+priv fn dispatch_own_copies(own: Option<OwnershipOp>) -> bool {
+    match own {
+        .None => true
+        .Some(op) => match op {
+            .Read | .Take | .Copy | .CopyReg | .Lend | .LendValue | .End | .Fill | .Replace => true
+            .Drop | .DropValue | .ScopeEnd | .BeginEdit | .CommitEdit => false
+        }
+    }
+}
+
+priv fn dispatch_reg_is_scalar(f: BirFunction, types: Vec<BirTypeNode>, r: u32) -> bool {
+    types[f.reg_types[r.to_u64()].to_u64()] is .Unit | .Bool | .Scalar { .. }
+}
+
+/// Appends every register `inst` defines to `out`; an op and its ownership row name the same one.
+priv fn dispatch_push_defs(inst: BirInst, mut out: Vec<u32>) {
+    let (d0, d1) = op_defs(inst.op)
+    let (o0, o1) = BirIds.local_defs(inst.ownership)
+    for d in [d0, d1, o0, o1] { if d is .Some(r) && !out.contains(r) { out.push(r) } }
+}
+
+/// The registers the copied blocks define, or `None` when a copy could change behaviour: an op or
+/// ownership row that may not repeat, a register that crosses the copied blocks' boundary, or an
+/// owned register that dies on an edge into or out of them.
+priv fn dispatch_copied_regs(f: BirFunction, own: FnOwnership, types: Vec<BirTypeNode>, plan: DispatchPlan) -> Option<Vec<u32>> {
+    let nb = f.blocks.len()
+    let copied: Vec<bool> = [j != DISPATCH_NO_BLOCK for j in plan.joins]
+    for b in plan.path { copied[b.to_u64()] = true }
+    let defs: Vec<u32> = []
+    for b in 0..nb {
+        if !copied[b] { continue }
+        for inst in f.blocks[b].insts {
+            if !dispatch_op_copies(inst.op) || !dispatch_own_copies(inst.ownership) { return .None }
+            dispatch_push_defs(inst, mut defs)
+        }
+    }
+    let is_def: Vec<bool> = Vec.filled(f.reg_types.len(), false)
+    for r in defs { is_def[r.to_u64()] = true }
+    let named: Vec<u32> = []
+    for b in 0..nb {
+        named.clear()
+        for i in 0..f.blocks[b].insts.len() {
+            let inst = f.blocks[b].insts[i]
+            let io = own.blocks[b].insts[i]
+            // A `setjmp` may return into any block, so keep the body as it is.
+            if inst.op is .UnwindBegin { return .None }
+            op_push_reads(inst.op, mut named)
+            BirIds.push_reads(inst.ownership, mut named)
+            for r in io.dead_uses { named.push(r) }
+            for r in io.single_use_dead { named.push(r) }
+            if !copied[b] {
+                let (d0, d1) = op_defs(inst.op)
+                if d0 is .Some(r) { named.push(r) }
+                if d1 is .Some(r) { named.push(r) }
+            }
+        }
+        BirIds.push_reads(f.blocks[b].term, mut named)
+        for r in named { if is_def[r.to_u64()] != copied[b] { return .None } }
+        for r in own.blocks[b].dead_on_entry {
+            if (copied[b] || is_def[r.to_u64()]) && !dispatch_reg_is_scalar(f, types, r) { return .None }
+        }
+    }
+    .Some(defs)
+}
+
+/// Where a case that lands on `b` ends up once empty blocks that only jump on are skipped.
+priv fn dispatch_case_target(f: BirFunction, own: FnOwnership, b: u32) -> u32 {
+    let at = b
+    for _ in 0..8 {
+        let bi = at.to_u64()
+        if f.blocks[bi].insts.len() != 0 || own.blocks[bi].dead_on_entry.len() != 0 { break }
+        let .Jump { target } = f.blocks[bi].term else { break }
+        at = target
+    }
+    at
+}
+
+/// Instructions to append to one block, with their ownership rows and the discriminant they compute.
+priv struct DispatchTail { insts: Vec<BirInst>, ios: Vec<InstOwnership>, discr: u32 }
+
+/// Appends `b`'s instructions to `tail`, with every register renamed through `maps`.
+priv fn dispatch_copy_block(f: BirFunction, own: FnOwnership, b: u32, maps: BirIdMap, mut tail: DispatchTail) {
+    let bi = b.to_u64()
+    for i in 0..f.blocks[bi].insts.len() {
+        let inst = f.blocks[bi].insts[i]
+        let io = own.blocks[bi].insts[i]
+        tail.insts.push(BirInst {
+            ownership: BirIds.map_ids(inst.ownership, maps),
+            origin: inst.origin,
+            op: BirIds.map_ids(inst.op, maps),
+            body_start: inst.body_start,
+            body_len: inst.body_len,
+        })
+        tail.ios.push(InstOwnership {
+            dead_uses: mapped_ids(maps.regs, io.dead_uses),
+            single_use_dead: mapped_ids(maps.regs, io.single_use_dead),
+            unused_def: mapped_optional_id(maps.regs, io.unused_def),
+            changes: io.changes.clone(),
+        })
+    }
+}
+
+/// One tail per source: the joins it jumps through, then the decode path, under fresh registers.
+/// Each fresh register's type and flags are appended to `reg_types` and `reg_flags`.
+priv fn dispatch_tails(
+    f: BirFunction, own: FnOwnership, plan: DispatchPlan, defs: Vec<u32>, discr: u32,
+    mut reg_types: Vec<u32>, mut reg_flags: Vec<RcFlags>,
+) -> Vec<DispatchTail> {
+    let maps = BirIdMap { regs: [r.to_u32() for r in 0..f.reg_types.len()], slots: [], types: [], defs: [] }
+    let tails: Vec<DispatchTail> = Vec.with_capacity(plan.sources.len())
+    for s in plan.sources {
+        for r in defs {
+            maps.regs[r.to_u64()] = reg_types.len().to_u32()
+            reg_types.push(f.reg_types[r.to_u64()])
+            reg_flags.push(own.regs[r.to_u64()])
+        }
+        let tail = DispatchTail { insts: [], ios: [], discr: maps.regs[discr.to_u64()] }
+        let next = if f.blocks[s.to_u64()].term is .Jump { target } { target } else { plan.path[0] }
+        while plan.joins[next.to_u64()] != DISPATCH_NO_BLOCK {
+            dispatch_copy_block(f, own, next, maps, mut tail)
+            next = plan.joins[next.to_u64()]
+        }
+        for b in plan.path { dispatch_copy_block(f, own, b, maps, mut tail) }
+        tails.push(tail)
+    }
+    tails
+}
+
+/// Ends block `b` with `tail`, a store of its discriminant into the slot, and a jump to the switch.
+priv fn dispatch_leave(mut f: BirFunction, mut own: FnOwnership, b: u32, move tail: DispatchTail, to: ThreadedDispatch) {
+    let bi = b.to_u64()
+    let store = BirOp.StorePlace { place: BirPlace { root: to.slot, projections: [] }, src: tail.discr }
+    f.blocks[bi].insts.append_move(move tail.insts)
+    own.blocks[bi].insts.append_move(move tail.ios)
+    let origin = f.blocks[bi].insts[f.blocks[bi].insts.len() - 1].origin
+    f.blocks[bi].insts.push(BirInst { origin, op: store, body_start: 0, body_len: 0 })
+    own.blocks[bi].insts.push(InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] })
+    f.blocks[bi].term = .Jump { target: to.block }
+}
+
+/// Copies the decode path onto the end of each source and moves switch block `at`'s switch into a
+/// new last block, which loads its discriminant from a new slot.
+priv fn dispatch_apply(mut f: BirFunction, mut own: FnOwnership, plan: DispatchPlan, defs: Vec<u32>, at: u32) -> Option<ThreadedDispatch> {
+    let ai = at.to_u64()
+    let .Switch { discr, discr_ty, cases, default_bb } = f.blocks[ai].term.clone() else { return .None }
+    let to = ThreadedDispatch { block: f.blocks.len().to_u32(), slot: f.slots.len().to_u32() }
+    let discr_type = f.reg_types[discr.to_u64()]
+    let reg_types = f.reg_types.clone()
+    let reg_flags = own.regs.clone()
+    let tails = dispatch_tails(f, own, plan, defs, discr, mut reg_types, mut reg_flags)
+    let is_def: Vec<bool> = Vec.filled(f.reg_types.len(), false)
+    for r in defs { is_def[r.to_u64()] = true }
+
+    // The slot states after the switch block cover the states after every copy of it.
+    let entry = own.blocks[ai].entry.clone()
+    for io in own.blocks[ai].insts { for c in io.changes { entry[c.slot.to_u64()] = c.state } }
+    entry.push(.Maybe)
+    for b in 0..own.blocks.len() {
+        own.blocks[b].entry.push(.Maybe)
+        // `dispatch_copied_regs` left only scalars here, which need no drop.
+        own.blocks[b].dead_on_entry = [r for r in own.blocks[b].dead_on_entry if !is_def[r.to_u64()]]
+    }
+    f.slots.push(BirSlot { id: to.slot, name: "", ty: discr_type, kind: .Temp })
+    own.slots.push(RcFlags { borrowed: false, needs_zero: false })
+
+    for i in 0..plan.sources.len() { dispatch_leave(mut f, mut own, plan.sources[i], tails[i].clone(), to) }
+    dispatch_leave(mut f, mut own, at, DispatchTail { insts: [], ios: [], discr }, to)
+
+    let arrived = reg_types.len().to_u32()
+    reg_types.push(discr_type)
+    reg_flags.push(RcFlags { borrowed: false, needs_zero: false })
+    f.reg_types = reg_types
+    own.regs = reg_flags
+    let slot = BirPlace { root: to.slot, projections: [] }
+    f.blocks.push(BirBlock {
+        id: to.block, label: "",
+        insts: [BirInst {
+            ownership: .Some(.Copy { dst: arrived, access: .Root { at: slot.clone() } }),
+            origin: .None, op: .LoadPlace { dst: arrived, place: slot }, body_start: 0, body_len: 0,
+        }],
+        term: .Switch {
+            discr: arrived, discr_ty,
+            cases: [BirSwitchCase { case: c.case, block: dispatch_case_target(f, own, c.block) } for c in cases],
+            default_bb: dispatch_case_target(f, own, default_bb),
+        },
+        loop_origin: .None,
+    })
+    own.blocks.push(BlockOwnership {
+        dead_on_entry: [], entry,
+        insts: [InstOwnership { dead_uses: [], single_use_dead: [], unused_def: .None, changes: [] }],
+    })
+    .Some(to)
+}
+
+/// Rewrites `f` when its body is one dispatch loop: a `while true` or `loop` whose only way back is
+/// through a `match` on a byte with [[DISPATCH_MIN_CASES]] arms or more, reached from the header
+/// without a branch. Returns the new switch block and its slot, or `None` with `f` as it was.
+/// With several such loops only the one with the most arms is rewritten.
+pub fn thread_dispatch(mut f: BirFunction, types: Vec<BirTypeNode>) -> Option<ThreadedDispatch> {
+    let found = for block in f.blocks {
+        if block.term is .Switch { discr_ty: .U8, cases, .. } && cases.len() >= DISPATCH_MIN_CASES { break true }
+    } else { false }
+    if !found { return .None }
+    let .Some(own) = f.counted.clone() else { return .None }
+    if !dispatch_ids_dense(f, own) { return .None }
+    let preds = dispatch_preds(f)
+    let at = DISPATCH_NO_BLOCK
+    let most = DISPATCH_MIN_CASES - 1u64
+    let chosen: Option<DispatchPlan> = .None
+    for b in 0..f.blocks.len() {
+        let .Switch { discr_ty: .U8, cases, .. } = f.blocks[b].term else { continue }
+        if cases.len() <= most || f.blocks[b].insts.len() == 0 { continue }
+        if dispatch_plan(f, preds, b.to_u32()) is .Some(plan) {
+            at = b.to_u32()
+            most = cases.len()
+            chosen = .Some(plan)
+        }
+    }
+    let .Some(plan) = chosen else { return .None }
+    let .Some(defs) = dispatch_copied_regs(f, own, types, plan) else { return .None }
+    let path_insts: u64 = 0
+    for b in plan.path { path_insts += f.blocks[b.to_u64()].insts.len() }
+    // Sources past the limits keep jumping to the header, whose own decode path still dispatches.
+    plan.sources.truncate(std.num.min(DISPATCH_MAX_COPIED / path_insts, DISPATCH_MAX_EDGES / most))
+    let to = dispatch_apply(mut f, mut own, plan, defs, at)
+    f.counted = .Some(own)
+    to
+}

@@ -430,9 +430,52 @@ priv fn exhaustive_enum_switch_default(ctx: TermEmitCtx, abi: AbiMemo, discr: u3
     }
 }
 
+/// Passes the discriminant a threaded jump leaves in its slot through an empty `asm`. Without it LLVM
+/// sinks the matching decode code of all arms back into the shared switch block, and with it the
+/// jump they were meant to own. The `asm` has no side effect, so `memory(none)` attributes hold.
+priv fn push_dispatch_discr(mut out: str, mut fe: FnEmitter, to: ThreadedDispatch) fails { BodyGap } {
+    let n = fresh_tmp(mut fe)
+    let slot = slot_ptr(fe, to.slot)?
+    emit_ir1(mut out, fe, "  %dsp_v_~n = load i8, ptr ~0, align 1\n", n, slot)
+    emit_ir0(mut out, fe, "  %dsp_o_~n = call i8 asm \"\", \"=r,0\"(i8 %dsp_v_~n) nounwind memory(none)\n", n)
+    emit_ir1(mut out, fe, "  store i8 %dsp_o_~n, ptr ~0, align 1\n", n, slot)
+}
+
+/// Lowers a threaded switch on a byte to an `indirectbr` through a constant table of 256 block
+/// addresses, so no range check stands between LLVM's tail duplicator and the arms. `sym` is the
+/// function's own symbol, `@` included.
+priv fn push_dispatch_table(mut out: str, mut fe: FnEmitter, sym: str, targets: TermTarget, discr: u32, cases: Vec<BirSwitchCase>, default_bb: u32) {
+    let table = "@.dispatch_${sym[1u64..sym.len]}"
+    let arms: Vec<u32> = Vec.filled(256u64, default_bb)
+    for c in cases { arms[c.case & 0xFFu64] = c.block }
+    let rows = "${table} = internal unnamed_addr constant [256 x ptr] ["
+    let labels: str = ""
+    let seen: Vec<u32> = []
+    for i in 0u64..256u64 {
+        if i > 0 { rows.push(", ") }
+        let label: str = ""
+        push_term_target(mut label, targets, arms[i])
+        rows.push("ptr blockaddress("); rows.push(sym); rows.push(", "); rows.push(label); rows.push(")")
+        if !seen.contains(arms[i]) {
+            if seen.len() > 0 { labels.push(", ") }
+            labels.push("label "); labels.push(label)
+            seen.push(arms[i])
+        }
+    }
+    rows.push("]\n")
+    fe.traps.sites.push(global_row(table, rows, true))
+    let n = fresh_tmp(mut fe)
+    emit_ir1(mut out, fe, "  %dsp_i_~n = zext i8 ~0 to i64\n", n, reg_ssa(fe, discr))
+    emit_ir1(mut out, fe, "  %dsp_p_~n = getelementptr inbounds [256 x ptr], ptr ~0, i64 0, i64 %dsp_i_~n\n", n, table)
+    emit_ir0(mut out, fe, "  %dsp_a_~n = load ptr, ptr %dsp_p_~n, align 8\n", n)
+    out.push("  indirectbr ptr %dsp_a_"); out.push_u64(n); out.push(", ["); out.push(labels); out.push("]")
+    push_inst_end(mut out, fe)
+}
+
 priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx: TermEmitCtx, term: BirTerminator, mut ret: RetEmit, mut cm: CoercedMerge) fails { BodyGap } {
     match term {
         BirTerminator.Jump { target } => {
+            if ctx.c.dispatch is .Some(to) && to.block == target { push_dispatch_discr(mut out, mut fe, to)? }
             out.push("  br label ")
             push_term_target(mut out, ctx.targets, target)
             out.push(ctx.latch)
@@ -448,6 +491,9 @@ priv fn push_term_core(mut out: str, mut fe: FnEmitter, mut memo: EmitMemo, ctx:
             out.push(ctx.prof)
             out.push(ctx.latch)
             push_inst_end(mut out, fe)
+        }
+        BirTerminator.Switch { discr, cases, default_bb, .. } if ctx.c.dispatch is .Some(to) && ctx.block == .Some(to.block.to_u64()) => {
+            push_dispatch_table(mut out, mut fe, memo_fn_symbol(ctx.m, memo, ctx.c.f.def)?, ctx.targets, discr, cases, default_bb)
         }
         BirTerminator.Switch { discr, discr_ty, cases, default_bb } => {
             if try_push_niche_switch(mut out, fe, mut memo, ctx, discr, discr_ty, cases, default_bb)
