@@ -78,10 +78,11 @@ pub fn MutPtr.add<T>(p: MutPtr<T>, n: u64) -> MutPtr<T> needs { std.Unsafe } { M
 pub fn Ptr.byte_add<T>(p: Ptr<T>, n: u64) -> Ptr<T> needs { std.Unsafe } { Ptr { addr: ffi_ptr_step(p.addr, n, 1u64) } }
 pub fn MutPtr.byte_add<T>(p: MutPtr<T>, n: u64) -> MutPtr<T> needs { std.Unsafe } { MutPtr { addr: ffi_ptr_step(p.addr, n, 1u64) } }
 
-/// Element `i` of the C array starting here, as C's `p[i]`.
-pub fn Ptr.read_at<T: std.Copy>(p: Ptr<T>, i: u64) -> T needs { std.Unsafe } { p.add(i).read() }
-pub fn MutPtr.read_at<T: std.Copy>(p: MutPtr<T>, i: u64) -> T needs { std.Unsafe } { p.add(i).read() }
-pub fn MutPtr.write_at<T: std.Copy>(p: MutPtr<T>, i: u64, move value: T) needs { std.Unsafe } { p.add(i).write(move value) }
+/// Element `i` of the C array starting here, as C's `p[i]`. The step traps on a null base or a
+/// wrapped address, so the address it returns is never null and needs no second check.
+pub fn Ptr.read_at<T: std.Copy>(p: Ptr<T>, i: u64) -> T needs { std.Unsafe } { std.rt.cell_load_at<T>(ffi_ptr_step(p.addr, i, std.mem.size_of<T>())) }
+pub fn MutPtr.read_at<T: std.Copy>(p: MutPtr<T>, i: u64) -> T needs { std.Unsafe } { std.rt.cell_load_at<T>(ffi_ptr_step(p.addr, i, std.mem.size_of<T>())) }
+pub fn MutPtr.write_at<T: std.Copy>(p: MutPtr<T>, i: u64, move value: T) needs { std.Unsafe } { std.rt.cell_store_at<T>(ffi_ptr_step(p.addr, i, std.mem.size_of<T>()), move value) }
 
 priv fn ffi_ptr_nonnull(addr: u64) requires addr != 0u64 {}
 

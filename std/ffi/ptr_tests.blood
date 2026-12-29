@@ -105,3 +105,21 @@ test "Ptr.byte_add and MutPtr.byte_add advance by raw bytes including on zero-si
         assert mu.byte_add(7u64).raw() == 4103u64
     }
 }
+
+/// `read_at` and `write_at` check only the step, so the step alone must refuse every null address.
+test "read_at and write_at trap a null base and a step that wraps to null" {
+    provide { std.Unsafe, std.test.TrapChild } {
+        let p = std.ffi.Ptr.from_raw<u64>(0u64)
+        let m = std.ffi.MutPtr.from_raw<u64>(0u64)
+        std.test.expect_trap_msg("requires_violation", || { let _ = p.read_at(0u64) })
+        std.test.expect_trap_msg("requires_violation", || { let _ = p.read_at(512u64) })
+        std.test.expect_trap_msg("requires_violation", || { let _ = m.read_at(512u64) })
+        std.test.expect_trap_msg("requires_violation", || { m.write_at(512u64, 1u64) })
+        let q = std.ffi.Ptr.from_raw<u64>(8u64)
+        let w = std.ffi.MutPtr.from_raw<u64>(8u64)
+        let back = std.u64.MAX / 8u64
+        std.test.expect_trap_msg("integer_overflow", || { let _ = q.read_at(back) })
+        std.test.expect_trap_msg("integer_overflow", || { let _ = w.read_at(back) })
+        std.test.expect_trap_msg("integer_overflow", || { w.write_at(back, 1u64) })
+    }
+}
