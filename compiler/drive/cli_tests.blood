@@ -445,7 +445,7 @@ test "eval-dx: blood --version and -V exit 0 with compact hash and touch no stor
     provide { std.os.Libc } {
         let disk = blood.drive_core.mem_files()
         let id = blood.emit.BinaryIdentity.from_hash(blood.Hash { a: 0xab, b: 0xcd, c: 0xef, d: 0x01 }, "")?
-        let want = "${blood.drive_core.short_hash(id.image)}, store vintage ${blood.drive_core.short_hash(blood.drive_core.store_vintage())}"
+        let want = "${blood.BLOOD_FORK}, ${blood.drive_core.short_hash(id.image)}, store vintage ${blood.drive_core.short_hash(blood.drive_core.store_vintage())}"
         let v_long = drive_run_default(mut disk, ["--version"], "never_opened", id.clone())
         assert v_long.code == 0u8 && v_long.text == "blood ${blood.BLOOD_VERSION} ($want)\n" && !v_long.text.contains("usage:")
         let v_short = drive_run_default(mut disk, ["-V"], "never_opened", id.clone())
@@ -468,11 +468,12 @@ test "blood --version without embedded stage record skips image hashing and bin-
     assert blood.emit.BinaryIdentity.embedded() is .None
     let vintage = blood.drive_core.store_vintage()
     let vintage_short = "store vintage ${blood.drive_core.short_hash(vintage)}"
-    let want_text = "blood ${blood.BLOOD_VERSION} ($vintage_short)\n"
+    let want_text = "blood ${blood.BLOOD_VERSION} (${blood.BLOOD_FORK}, $vintage_short)\n"
     let pure_text = render_version(.None, .Compact)
     assert pure_text.code == 0u8 && pure_text.text == want_text && pure_text.doc is .None
     let pure_json = render_version(.None, .Json)
     assert pure_json.code == 0u8 && ct_valid_json(pure_json.text)
+    assert pure_json.text.contains("\"fork\":\"${blood.BLOOD_FORK}\"")
     assert pure_json.text.contains("\"ok\":true") && pure_json.text.contains("\"version\":\"${blood.BLOOD_VERSION}\"")
     assert pure_json.text.contains("\"compiler\":\"\"") && pure_json.text.contains("\"store_vintage\":\"${blood.Hash.hex(vintage)}\"")
     let pure_tty = render_version(.None, .Tty)

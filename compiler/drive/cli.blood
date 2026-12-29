@@ -57,7 +57,7 @@ priv struct ShowMultiJson {
 }
 
 @derive(std.Json)
-priv struct VersionJson { ok: bool, version: str, compiler: str, store_vintage: str }
+priv struct VersionJson { ok: bool, version: str, fork: str, compiler: str, store_vintage: str }
 
 @derive(std.Json)
 priv struct CommandOutputJson {
@@ -788,11 +788,11 @@ priv fn render_version(identity: Option<blood.emit.BinaryIdentity>, fmt: blood.d
         .None => ("", "")
     }
     if fmt is .Json {
-        return blood.diag.Rendered.json(VersionJson { ok: true, version: blood.BLOOD_VERSION, compiler: compiler_hex, store_vintage: blood.Hash.hex(vintage) }, 0)
+        return blood.diag.Rendered.json(VersionJson { ok: true, version: blood.BLOOD_VERSION, fork: blood.BLOOD_FORK, compiler: compiler_hex, store_vintage: blood.Hash.hex(vintage) }, 0)
     }
-    let detail = if compiler_short.len() > 0 { "$compiler_short, $vintage_short" } else { vintage_short }
+    let detail = if compiler_short.len() > 0 { "${blood.BLOOD_FORK}, $compiler_short, $vintage_short" } else { "${blood.BLOOD_FORK}, $vintage_short" }
     let doc: Option<blood.diag.HumanDoc> = if fmt is .Tty {
-        .Some(.Version { version: blood.BLOOD_VERSION, compiler: compiler_short, store: store_short, host: blood.drive_core.host_target_triple() })
+        .Some(.Version { version: "${blood.BLOOD_VERSION} (${blood.BLOOD_FORK})", compiler: compiler_short, store: store_short, host: blood.drive_core.host_target_triple() })
     } else { .None }
     blood.diag.Rendered { text: "$DRIVE_CLI_NAME ${blood.BLOOD_VERSION} ($detail)\n", code: 0, doc }
 }

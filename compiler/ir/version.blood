@@ -11,6 +11,10 @@ pub const BLOOD_VERSION_BUILD: u16 = 0u16
 /// When non-empty, `MAJOR.MINOR.PATCH` must be strictly greater than `OLDEST_CHECKOUT_PIN`.
 priv const BLOOD_VERSION_PRERELEASE: str = ""
 
+/// The fork this compiler was built from, shown beside the version. `BLOOD_VERSION` keeps the
+/// release's number: a `toolchain:` pin and the tag of an official package are matched against it.
+pub const BLOOD_FORK: str = "wevm/blood zembed"
+
 /// Formats the display version (with optional prerelease suffix) and the strictly numeric
 /// four-part Windows PE version quad (`MAJOR.MINOR.PATCH.BUILD`).
 priv fn blood_version_strings(
