@@ -3,13 +3,15 @@
 namespace compiler
 
 @derive(Copy)
-priv enum DspShape { Interp, CondLoop, WordDiscr }
+priv enum DspShape { Interp, CondLoop, WordDiscr, OuterRead, StuckTail }
 
 priv fn dsp_const(dst: u32, bits: u64) -> BirInst { quiet_inst(.Const { dst, value: .Scalar { scalar: .U8, bits } }) }
 
 /// `fn run(x: u8) -> u8 { loop { let op = x; match op { 0 => x = 1, 1 => x = 2, .. } }; 0 }` with
 /// `arms` arms, plus one arm that returns. Every arm jumps to a shared latch, as after a `match`.
-/// `CondLoop` leaves the loop on a parameter, and `WordDiscr` switches on a `u64`.
+/// `CondLoop` leaves the loop on a parameter, and `WordDiscr` switches on a `u64`. The first two arms
+/// of `OuterRead` and `StuckTail` share a tail of their own: one stores a register the entry block
+/// defined, the other holds a black box, which a copy may not repeat.
 priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
     let m = empty_module()
     m.refs = [tcallee(0x7F01)]
@@ -30,8 +32,11 @@ priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
     if wide { decode.push(quiet_inst(.Cast { dst: 3, src_ty: 0, dst_ty: 2, kind: .IntExtendUnsigned, src: 2 })) }
     let cases: Vec<BirSwitchCase> = [BirSwitchCase { case: i.to_u64(), block: first_arm + i } for i in 0..arms]
     let discr_ty: BirScalar = if wide { .U64 } else { .U8 }
+    let tail = latch + 1
+    let split = shape is .OuterRead || shape is .StuckTail
+    let outer = first_arm + arms
     let blocks: Vec<BirBlock> = [
-        quiet_block(0, [], .Jump { target: 1 }),
+        quiet_block(0, if split { [dsp_const(outer, 7)] } else { [] }, .Jump { target: 1 }),
         quiet_block(1, [cond], .Branch { cond: 0, then_bb: 2, else_bb: 3, weights: .None }),
         quiet_block(2, decode, .Switch { discr: if wide { 3 } else { 2 }, discr_ty, cases, default_bb: 4 }),
         quiet_block(3, [], .Jump { target: 4 }),
@@ -39,9 +44,14 @@ priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
     ]
     for i in 0..arms {
         reg_types.push(0)
-        blocks.push(quiet_block(first_arm + i, [dsp_const(5 + i, i.to_u64() * 3 + 1), jt_store(0, 5 + i)], .Jump { target: latch }))
+        blocks.push(quiet_block(first_arm + i, [dsp_const(5 + i, i.to_u64() * 3 + 1), jt_store(0, 5 + i)], .Jump { target: if split && i < 2 { tail } else { latch } }))
     }
     blocks.push(quiet_block(latch, [], .Jump { target: 1 }))
+    if split {
+        reg_types.append_cloned([0u32, 0])
+        let op = if shape is .OuterRead { jt_store(0, outer) } else { quiet_inst(.BlackBox { dst: outer + 1, ty: 0, src: outer }) }
+        blocks.push(quiet_block(tail, [op], .Jump { target: latch }))
+    }
     jt_wrap_fn(m, params, slots, reg_types, blocks)
 }
 
@@ -59,6 +69,26 @@ test "dispatch: every arm of a byte match in a while-true loop decodes and dispa
     assert ir.contains(" = internal unnamed_addr constant [256 x ptr] [ptr blockaddress(")
     // The twelve arms and the first entry each leave through their own opaque copy of the opcode.
     assert std.text.count(ir, "call i8 asm \"\", \"=r,0\"") == 13 + 1
+}
+
+test "dispatch: a tail two arms share takes no other arm's jump" {
+    // Copied onto both arms when it reads a register from before the loop. The tail and the latch are
+    // no longer reached, but they decode too.
+    let outer = dsp_unit_for(.OuterRead, 12, DSP_LINUX)?
+    assert std.text.count(outer, "indirectbr ") == 1
+    assert std.text.count(outer, "call i8 asm \"\", \"=r,0\"") == 14 + 1
+    // One jump for both arms when it may not be copied.
+    let stuck = dsp_unit_for(.StuckTail, 12, DSP_LINUX)?
+    assert std.text.count(stuck, "indirectbr ") == 1
+    assert std.text.count(stuck, "call i8 asm \"\", \"=r,0\"") == 12 + 1
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc.len > 0
+        for ir in [outer, stuck] {
+            let asm = simd_compile_asm(cc, "dispatch-tail", DSP_LINUX, ["-O3"], ir)?
+            assert std.text.count(asm, "jmpq\t*") >= 11
+        }
+    }
 }
 
 test "dispatch: loops of other shapes keep their one switch" {
