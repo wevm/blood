@@ -1035,7 +1035,8 @@ priv fn pool_env_scan_finish(st: PoolEnvScan) -> u64 {
 }
 
 /// Feeds the NUL-terminated C string at `p` (including its terminating `0u8`) through
-/// [[pool_env_scan_byte]], stopping at `Done` or the terminator.
+/// [[pool_env_scan_byte]], stopping at `Done`, the first byte that rules the entry out, or the
+/// terminator.
 @overflow(trap)
 priv fn pool_env_scan_cstr(p: u64, st: PoolEnvScan, mode: EnvCase) -> PoolEnvScan {
     loop (i: u64 = 0u64, s: PoolEnvScan = st) {
@@ -1045,6 +1046,9 @@ priv fn pool_env_scan_cstr(p: u64, st: PoolEnvScan, mode: EnvCase) -> PoolEnvSca
             break ns
         } else if b == 0u8 {
             break ns
+        } else if ns is PoolEnvScan.Skip {
+            // The caller has a pointer to the next entry, so the rest of this one does not matter.
+            break PoolEnvScan.Match { idx: 0u64 }
         } else {
             continue(i + 1u64, ns)
         }
