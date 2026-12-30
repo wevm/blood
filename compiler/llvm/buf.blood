@@ -304,7 +304,7 @@ pub fn push_buf_get(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut
             (bh, if bounds is Bounds.Proved { "" } else { bl }, bc)
         }
     }
-    if len.len() > 0 {
+    if len.len() > 0 && !push_index_run(mut out, mut fe, idx, len) {
         let nid = ir_id("", n)
         inst_ir3(mut out, fe, "  %bgoob_~0 = icmp uge i64 ~1, ~2", nid, idx, len)
         inst_ir1(mut out, fe, "  br i1 %bgoob_~0, label %bg_trap_~0, label %bg_ok_~0~T", nid)

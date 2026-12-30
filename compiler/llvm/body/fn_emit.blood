@@ -195,6 +195,8 @@ pub struct FnEmitter {
     priv has_buf_cow_tmp: bool = false
     /// The underflow check that a later bounds check in this block reports ([[owed_underflow_at]]).
     owed_underflow: Option<OwedUnderflow> = Option<OwedUnderflow>.None
+    /// The reads whose bounds one check covers, from the first of them to the last ([[index_run_at]]).
+    index_run: Option<IndexRun> = Option<IndexRun>.None
     /// Parallel to `glue`: per-type `TypeGlueOp` flags of ownership operations referenced so far.
     priv glue_ops: Vec<std.Flags8<TypeGlueOp>> = Vec.new()
     /// Lazily populated type-to-index map for `glue` (assumes append-only; shrink triggers rebuild, in-place overwrite unsupported).

@@ -24,6 +24,10 @@ priv fn uf_then(ops: Vec<BirOp>, more: Vec<BirOp>) -> Vec<BirOp> {
     all
 }
 
+priv fn uf_holds_st(place: BirPlace, top: BirSlotKind) -> bool {
+    place.projections.len() == 0 && (place.root == 0 || place.root == 2 && top is .ParamBorrow)
+}
+
 /// The unit IR of `fn(st: [elem], sp: u64, [mut] top: u64) -> u64` over `ops`, which define `reg_types`
 /// registers and return `ret`. Slot 1 is `sp` and slot 2 is `top`.
 priv fn uf_ir(ops: Vec<BirOp>, ret: u32, elem_ty: u32 = 1, top: BirSlotKind = .Local, target: str = "x86_64-unknown-linux-gnu", st: u32 = 2) -> str fails { Malformed, BodyGap } {
@@ -36,21 +40,23 @@ priv fn uf_ir(ops: Vec<BirOp>, ret: u32, elem_ty: u32 = 1, top: BirSlotKind = .L
         BirParam { name: "sp", slot: 1, ty: 1, convention: ParamConvention.Read }
     ]
     if top is .ParamInout { params.push(BirParam { name: "top", slot: 2, ty: 1, convention: ParamConvention.Inout }) }
+    // Another container of the same type.
+    if top is .ParamBorrow { params.push(BirParam { name: "top", slot: 2, ty: st, convention: ParamConvention.Read }) }
     let slots: Vec<BirSlot> = [
         BirSlot { id: 0, name: "st", ty: st, kind: if st == 2 { BirSlotKind.ParamValue } else { BirSlotKind.ParamBorrow } }
         BirSlot { id: 1, name: "sp", ty: 1, kind: BirSlotKind.ParamValue }
-        BirSlot { id: 2, name: "top", ty: 1, kind: top }
+        BirSlot { id: 2, name: "top", ty: if top is .ParamBorrow { st } else { 1 }, kind: top }
     ]
-    let regs: Vec<u32> = Vec.filled(8, 1u32)
+    let regs: Vec<u32> = Vec.filled(24, 1u32)
     for op in ops { if op is BirOp.LoadPlace { dst, place } {
-        if place.root == 0 && place.projections.len() == 0 { regs[dst.to_u64()] = st }
+        if uf_holds_st(place, top) { regs[dst.to_u64()] = st }
         for p in place.projections { if p is BirProj.Index { elem_ty: read, .. } { regs[dst.to_u64()] = read } }
     } }
     let insts = insts_of(ops)
     for i in 0..insts.len() {
         insts[i].origin = .Some(10 + i.to_u32())
         insts[i].ownership = match ops[i] {
-            BirOp.LoadPlace { dst, place } if place.root == 0 && place.projections.len() == 0 => .Some(OwnershipOp.Read { dst, access: BirMem.Root { at: place.clone() }, loan: 0 })
+            BirOp.LoadPlace { dst, place } if uf_holds_st(place, top) => .Some(OwnershipOp.Read { dst, access: BirMem.Root { at: place.clone() }, loan: 0 })
             BirOp.LoadPlace { dst, place } => .Some(OwnershipOp.Copy { dst, access: BirMem.Root { at: place.clone() } })
             BirOp.StorePlace { place, src } => .Some(OwnershipOp.Replace { access: BirMem.Root { at: place.clone() }, src: BirValueUse.Acquire { reg: src } })
             _ => .None

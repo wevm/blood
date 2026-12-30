@@ -1,0 +1,161 @@
+/// `a[i]`, `a[i + 1]`, `a[i + 2]` with one guard: which reads share it, and that each input still
+/// raises the trap it raised with one guard for each read.
+namespace compiler;
+
+/// Adds the constant `k` to the `u64` register `lhs`, or takes `-k` from it. Uses registers `dst` and `dst + 1`.
+priv fn ir_step(mut ops: Vec<BirOp>, dst: u32, lhs: u32, k: i64) {
+    ops.push(const_u64(dst + 1, if k < 0 { (0 - k).to_u64() } else { k.to_u64() }))
+    ops.push(BirOp.Binary { dst, operand_ty: 1, op: if k < 0 { BirBinOp.IntSubChecked } else { BirBinOp.IntAddChecked }, lhs, rhs: dst + 1 })
+}
+
+/// Reads of `st[sp + k]` for each `k`, whose sum is register 23. With `through`, each index is one step
+/// from the last and goes through a local, as in `p += 1; st[p]`.
+priv fn ir_reads(at: Vec<i64>, through: bool, get: bool = false) -> Vec<BirOp> {
+    let ops: Vec<BirOp> = [load_reg(0, 1), const_u64(23, 0)]
+    if through { ops.push(BirOp.StorePlace { place: uf_place(2, []), src: 0 }) }
+    let from = 0i64
+    for i in 0..at.len() {
+        let r = (i * 5 + 1).to_u32()
+        let index = 0u32
+        if through { ops.push(load_reg(r + 3, 2)); index = r + 3 }
+        if at[i] != from {
+            ir_step(mut ops, r, index, at[i] - from)
+            index = r
+            if through { ops.push(BirOp.StorePlace { place: uf_place(2, []), src: r }); from = at[i] }
+        }
+        if get {
+            ops.push(load_reg(r + 4, 0))
+            ops.push(BirOp.BufGet { dst: r + 2, source: .Place { place: uf_place(0, []) }, index, bounds: .Checked, take: false })
+        } else { ops.push(uf_read(r + 2, index, 1, .Checked)) }
+    }
+    ops
+}
+
+test "reads at rising offsets share the first one's guard" {
+    for through in [false, true] {
+        let ir = uf_ir(ir_reads([0, 1, 2], through), 3)?
+        assert std.text.count(ir, "@llvm.usub.sat.i64(i64 %") == 1
+        // The steps between the reads cannot wrap once it passes.
+        assert !ir.contains("call { i64, i1 } @llvm.uadd.with.overflow.i64(")
+        assert std.text.count(ir, "call void @__blood_trap_bounds(") == 3
+    }
+    assert std.text.count(uf_ir(ir_reads([0, 1], false, true), 3, 1, .Local, "x86_64-unknown-linux-gnu", 4)?, "@llvm.usub.sat.i64(i64 %") == 1
+}
+
+/// The guards in `ops` that cover more than one read.
+priv fn ir_runs(ops: Vec<BirOp>) -> u64 fails { Malformed, BodyGap } { std.text.count(uf_ir(ops, 3)?, "@llvm.usub.sat.i64(i64 %") }
+
+test "a read keeps its own guard when something could change or run before it" {
+    let first: Vec<BirOp> = [load_reg(0, 1), uf_read(3, 0, 1, .Checked)]
+    let next = uf_read(7, 4, 1, .Checked)
+    let step = ir_reads([0], false)
+    step.clear()
+    ir_step(mut step, 4, 0, 1)
+    step.push(next.clone())
+    assert ir_runs(uf_then(first, step))? == 1
+    // The same or a lower index is not ahead of the first.
+    assert ir_runs(ir_reads([1, 0], false))? == 0
+    assert ir_runs(ir_reads([0, 0], false))? == 0
+    // An index made from another register.
+    let other: Vec<BirOp> = [uf_read(4, 0, 1, .Checked), BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 4, rhs: 0 }, uf_read(7, 5, 1, .Checked)]
+    assert ir_runs(uf_then(first, other))? == 0
+    let from: Vec<BirOp> = [const_u64(9, 7)]
+    ir_step(mut from, 4, 9, 1)
+    assert ir_runs(uf_then(uf_then(from, first), [next]))? == 0
+    // A write the caller can see, and a trap of another kind.
+    let wrote: Vec<BirOp> = [BirOp.StorePlace { place: uf_place(0, [BirProj.Index { index: 0, elem_ty: 1, bounds: .Checked }]), src: 0 }]
+    assert ir_runs(uf_then(first, uf_then(wrote, step)))? == 0
+    let trap: Vec<BirOp> = [BirOp.Binary { dst: 9, operand_ty: 1, op: BirBinOp.IntMulChecked, lhs: 3, rhs: 3 }]
+    assert ir_runs(uf_then(first, uf_then(trap, step)))? == 0
+    // A step back can underflow, and has to trap before the next read.
+    let back: Vec<BirOp> = [load_reg(0, 1), uf_read(3, 0, 1, .Checked)]
+    ir_step(mut back, 4, 0, -1)
+    ir_step(mut back, 6, 4, 2)
+    back.push(uf_read(9, 6, 1, .Checked))
+    assert ir_runs(back)? == 0
+    // A read of another container.
+    for other in [0u32, 2] {
+        let gets = ir_reads([0, 1], false, true)
+        let at = gets.len() - 1
+        gets[at - 1] = load_reg(10, other)
+        gets[at] = BirOp.BufGet { dst: 8, source: .Place { place: uf_place(other, []) }, index: 6, bounds: .Checked, take: false }
+        let ir = uf_ir(gets, 3, 1, .ParamBorrow, "x86_64-unknown-linux-gnu", 4)?
+        assert std.text.count(ir, "@llvm.usub.sat.i64(i64 %") == if other == 0 { 1 } else { 0 }
+    }
+    // A step far enough that sums of them could wrap.
+    let far = ir_reads([0], false)
+    ir_step(mut far, 6, 0, 0x1_0000)
+    far.push(uf_read(9, 6, 1, .Checked))
+    assert ir_runs(far)? == 0
+}
+
+/// Runs the reads at offsets `AT` from `sp` for every length up to 4 and each `sp` around the edges, and
+/// checks their sum or the first trap against separate checks.
+priv const IR_JUDGE_C: str = "#include <setjmp.h>
+#include <stdint.h>
+static jmp_buf out;
+const char owner[] __asm__(FN) = {0};
+_Noreturn void __blood_trap_integer_overflow(void *s) { longjmp(out, 1); }
+static uint64_t at;
+_Noreturn void __blood_trap_bounds(void *s, uint64_t i, uint64_t n) { at = i; longjmp(out, 2); }
+uint64_t probe(const uint64_t *p, uint64_t n, uint64_t sp);
+int main(void) {
+  static const uint64_t st[4] = {1, 16, 256, 4096}, sps[] = {0, 1, 2, 3, 4, 5, 6, UINT64_MAX - 3, UINT64_MAX - 2, UINT64_MAX - 1, UINT64_MAX};
+  static const int ks[] = {AT};
+  for (uint64_t n = 0; n <= 4; n++) for (int i = 0; i < 11; i++) {
+    uint64_t sp = sps[i], sum = 0, bad = 0, got = 0;
+    int want = 0;
+    for (int j = 0; j < sizeof ks / sizeof *ks && !want; j++) {
+      uint64_t x = sp + (int64_t)ks[j];
+      if (ks[j] < 0 ? sp < (uint64_t)-ks[j] : x < sp) want = 1;
+      else if (x >= n) { want = 2; bad = x; }
+      else sum += st[x];
+    }
+    int trap = setjmp(out);
+    if (!trap) got = probe(st, n, sp);
+    if (trap != want || (trap == 2 && at != bad) || (!want && got != sum)) return 1;
+  }
+  return 0;
+}
+"
+
+test "each length and index raises the trap that a guard for each read raised" {
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-index-run")?
+        let cases: Vec<Vec<i64>> = [[0, 1], [0, 1, 2], [0, 2, 1], [0, 0, 1], [0, 3, 1], [-1, 0, 1], [-2, 0], [1, 2], [2, 1, 0], [-1, 1, -1]]
+        for at in cases { for through in [false, true] {
+            let ops = ir_reads(at, through)
+            let sum = 23u32
+            for i in 0..at.len() {
+                let read = (i * 5 + 3).to_u32()
+                let into = 17 + i.to_u32()
+                ops.push(BirOp.Binary { dst: into, operand_ty: 1, op: BirBinOp.IntAddWrap, lhs: sum, rhs: read })
+                sum = into
+            }
+            let ir = uf_ir(ops, sum)?
+            assert ir.contains("@llvm.usub.sat.i64(i64 %") == (at[0] != 2)
+            ir_judge(cc, "index_run", ir)?
+            let start = ir.find("define ")?
+            let name = ir[ir.find_from("@", start)?..ir.find_from("(", start)?]
+            let owner_at = ir.find(".fn_")?
+            let owner = ir[owner_at..ir.find_from(" ", owner_at)?].clone()
+            ir.push("define i64 @probe(ptr %p, i64 %n, i64 %sp) {\n  %r = call fastcc i64 $name(ptr %p, i64 %n, i64 %sp)\n  ret i64 %r\n}\n")
+            shard_test_write("$dir/run.ll", ir)?
+            shard_test_write("$dir/run.c", IR_JUDGE_C)?
+            let offsets: str = ""
+            for k in at { offsets.push("$k,") }
+            for opt in ["-O0", "-O3"] {
+                let build = std.sys.command(cc)
+                for arg in ["-Wno-override-module", "-ffunction-sections", "-Wl,--gc-sections", opt.clone(), "-DFN=\"$owner\"", "-DAT=$offsets", "$dir/run.c", "$dir/run.ll", "-o", "$dir/run"] { std.sys.arg(mut build, arg) }
+                let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+                assert built.stderr == "" && built.status is std.sys.Exit.Code { code: 0 }
+                let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/run"))? }
+                assert ran.status is std.sys.Exit.Code { code: 0 }
+            }
+        } }
+        std.os.remove_all(dir)?
+    }
+}

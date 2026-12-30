@@ -1,0 +1,181 @@
+/// One guard for `a[i]`, `a[i + 1]`, `a[i + 2]`. The first read compares `i` with `len - 2`, so the
+/// reads after it need no check. If that fails, one of the reads is out of bounds, and the cold
+/// edge makes the original checks in order to raise the trap of the first one that is.
+namespace compiler;
+
+/// A checked read `ahead` elements past the first one of its run, reported at `at`.
+pub struct RunRead { index: u32, ahead: u64, inst: u64, at: Option<InstPosition>, debug: DebugInfo }
+
+/// The reads after the first of a run, whose bounds its check covers. `steps` are the index additions
+/// and subtractions between them, which cannot wrap once that check has passed. The first `done`
+/// reads are emitted.
+pub struct IndexRun { checked: bool, reads: Vec<RunRead>, done: u64, steps: Vec<u32> }
+
+/// Instructions searched before the first read for what its index was made from, and after it for
+/// more reads.
+const INDEX_RUN_WINDOW: u64 = 32
+/// Largest constant in an index, far below where `len - ahead` or a sum of steps could overflow.
+const INDEX_RUN_MAX_STEP: u64 = 0xFFFF
+
+/// Register `reg`, or the scalar at `place` when it holds the same value, is register `base` plus `k`.
+priv struct RunValue { reg: u32, place: Option<BirPlace>, base: u32, k: i64 }
+
+priv fn run_value(known: Vec<RunValue>, reg: u32) -> (u32, i64) {
+    for v in known { if v.reg == reg { break (v.base, v.k) } } else { (reg, 0) }
+}
+
+/// The value of register `reg` when an instruction from `start` to `at` made it, or one already
+/// emitted did, and it is a constant.
+priv fn run_const(run: FnEmit, start: u64, at: u64, reg: u32) -> Option<u64> {
+    for i in start..at {
+        if run.ops[i] is BirOp.Const { dst, value: BirLiteral.Scalar { scalar: BirScalar.U64, bits } } && dst == reg { break .Some(bits) }
+    } else { reg_uint_const(run.state, reg) }
+}
+
+/// Records what instruction `at` of the block that begins at `start` computes. Anything but plain
+/// scalar work may write a place, so it forgets them.
+priv fn run_note(run: FnEmit, m: BirModule, start: u64, at: u64, mut known: Vec<RunValue>) {
+    let f = run.ctx.f
+    let op = run.ops[at]
+    match op {
+        BirOp.LoadPlace { dst, place } if reg_is_scalar(f, m, dst) => {
+            if !place_step_pure(place, f.slots) { return }
+            let (base, k) = for v in known { if v.place is .Some(p) && p == place { break (v.base, v.k) } } else { (dst, 0) }
+            known.push(RunValue { reg: dst, place: .Some(place.clone()), base, k })
+        }
+        BirOp.StorePlace { place, src } if place_step_pure(place, f.slots) && reg_is_scalar(f, m, src) => {
+            for i in 0..known.len() { if known[i].place is .Some(p) && p.root == place.root { known[i].place = .None } }
+            let (base, k) = run_value(known, src)
+            known.push(RunValue { reg: src, place: .Some(place.clone()), base, k })
+        }
+        BirOp.Copy { dst, src } => { let (base, k) = run_value(known, src); known.push(RunValue { reg: dst, place: .None, base, k }) }
+        BirOp.Binary { dst, .. } => { if run_step(run, m, start, at, known) is .Some((base, k)) { known.push(RunValue { reg: dst, place: .None, base, k }) } }
+        BirOp.LoadPlace { .. } | BirOp.BufGet { take: false, .. } | BirOp.Const { .. } | BirOp.Cast { .. } | BirOp.Unary { .. } | BirOp.LoadConstDef { .. } => ()
+        _ => for i in 0..known.len() { known[i].place = .None }
+    }
+}
+
+/// The base and offset of a `u64` addition or subtraction of a constant that cannot wrap.
+priv fn run_step(run: FnEmit, m: BirModule, start: u64, at: u64, known: Vec<RunValue>) -> Option<(u32, i64)> {
+    let BirOp.Binary { operand_ty, op: bo, lhs, rhs, .. } = run.ops[at] else { return .None }
+    let up = bo is BirBinOp.IntAddChecked | BirBinOp.IntAddNoWrap
+    if !up && !(bo is BirBinOp.IntSubChecked | BirBinOp.IntSubNoWrap) { return .None }
+    if !(m.types[operand_ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }) { return .None }
+    let .Some(step) = run_const(run, start, at, rhs) else { return .None }
+    if step > INDEX_RUN_MAX_STEP { return .None }
+    let (base, k) = run_value(known, lhs)
+    .Some((base, if up { k + step.to_i64() } else { k - step.to_i64() }))
+}
+
+/// The container `op` reads a scalar from at a checked index, and that index.
+priv fn run_read(run: FnEmit, m: BirModule, op: BirOp) -> Option<(BirPlace, u32)> {
+    let f = run.ctx.f
+    if first_checked_index(f, m, op) is .None { return .None }
+    match op {
+        BirOp.LoadPlace { dst, place } => {
+            let n = place.projections.len()
+            if def_elided(run.state, dst) || n == 0 { return .None }
+            let BirProj.Index { index, .. } = place.projections[n - 1] else { return .None }
+            let within = BirPlace { root: place.root, projections: place.projections.clone() }
+            within.projections.truncate(n - 1)
+            if place_step_pure(within, f.slots) { .Some((within, index)) } else { .None }
+        }
+        BirOp.BufGet { source: BirBufRead.Place { place }, index, .. } => .Some((place.clone(), index))
+        _ => .None
+    }
+}
+
+/// Whether `op` neither traps nor writes anything the caller can see, so a later check of the run
+/// may be made before it.
+priv fn run_can_pass(run: FnEmit, m: BirModule, op: BirOp, own: Option<OwnershipOp>) -> bool {
+    let f = run.ctx.f
+    match op {
+        BirOp.BufGet { dst, source: BirBufRead.Place { place }, bounds: Bounds.Proved, take: false, .. } =>
+            reg_is_scalar(f, m, dst) && place_step_pure(place, f.slots)
+        BirOp.LoadPlace { dst, place } if reg_is_scalar(f, m, dst) && !f.slots[place.root.to_u64()].guarded =>
+            for p in place.projections {
+                if !(p is BirProj.Field { .. } | BirProj.Index { bounds: Bounds.Proved, .. }) { break false }
+            } else { true }
+        BirOp.Binary { op: BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked, .. } => false
+        _ => can_run_between(run, m, op, own)
+    }
+}
+
+/// The run that starts with the checked read at instruction `j` of block `b` (`at` in `run.ops`),
+/// or `None` when no later read in the block is ahead of it.
+pub fn index_run_at(run: FnEmit, m: BirModule, b: u64, j: u64, at: u64) -> Option<IndexRun> {
+    if !(run.state.bounds is BoundsPolicy.Checked) || !(run.state.steps is StepCount.Off) { return .None }
+    let .Some((within, first)) = run_read(run, m, run.ops[at]) else { return .None }
+    let known: Vec<RunValue> = []
+    for i in j - std.num.min(j, INDEX_RUN_WINDOW)..j { run_note(run, m, at - j, at - (j - i), mut known) }
+    let (base, k0) = run_value(known, first)
+    let owns = run.ctx.ownership.blocks[b].insts
+    let insts = run.ctx.f.blocks[b].insts
+    let reads: Vec<RunRead> = []
+    let steps: Vec<u32> = []
+    let stop = false
+    for i in j + 1..std.num.min(owns.len(), j + 1 + INDEX_RUN_WINDOW) {
+        let flat = at + (i - j)
+        let op = run.ops[flat]
+        for plan in run.flow.buf_pushes { if plan.reserve_inst == flat { stop = true } }
+        if stop || owns[i].dead_uses.len() != 0 { break }
+        if run_read(run, m, op) is .Some((place, index)) {
+            let (from, k) = run_value(known, index)
+            if place != within || from != base || k <= k0 { break }
+            let ahead = (k - k0).to_u64()
+            reads.push(RunRead {
+                index, ahead, inst: i, at: .Some(InstPosition { block: b.to_u32(), index: i, origin: insts[i].origin }), debug: run.state.debug
+            })
+        } else if op is BirOp.Binary { dst, op: BirBinOp.IntAddChecked | BirBinOp.IntSubChecked, .. } {
+            // One that lands below the first index could underflow, and has to trap before the next read.
+            let .Some((from, k)) = run_step(run, m, at - j, flat, known) else { break }
+            if from != base || k < k0 { break }
+            steps.push(dst)
+        } else if !run_can_pass(run, m, op, insts[i].ownership) { break }
+        run_note(run, m, at - j, flat, mut known)
+    }
+    if reads.len() == 0 { return .None }
+    .Some(IndexRun { checked: false, reads, done: 0, steps })
+}
+
+/// Whether the open run's check showed that the step defining `reg` does not wrap.
+pub fn in_index_run(fe: FnEmitter, reg: u32) -> bool { fe.index_run is .Some(run) && run.checked && run.steps.contains(reg) }
+
+/// Emits what the bounds check on `idx` becomes inside a run and returns `true`, or returns `false`
+/// when no run is open. The first read emits the check of them all, and the others emit nothing.
+pub fn push_index_run(mut out: str, mut fe: FnEmitter, idx: str, len: str) -> bool {
+    let .Some(run) = std.mem.replace(mut fe.index_run, Option<IndexRun>.None) else { return false }
+    if run.checked {
+        let read = run.reads[run.done]
+        run.done += 1
+        // Reaching this read means that the index did not underflow either.
+        if fe.owed_underflow is .Some(owed) && owed.index == read.index { fe.owed_underflow = .None }
+        if run.done < run.reads.len() { fe.index_run = .Some(run) }
+        return true
+    }
+    let most: u64 = 0
+    for read in run.reads { most = std.num.max(most, read.ahead) }
+    let n = fresh_tmp(mut fe)
+    // A length below `most` leaves no index that passes, and `i + most` is never formed, so it cannot wrap.
+    emit_ir3(mut out, fe, "  %run_lim_~n = call i64 @llvm.usub.sat.i64(i64 ~0, i64 ~1)\n  %run_oob_~n = icmp uge i64 ~2, %run_lim_~n\n  br i1 %run_oob_~n, label %run_cold_~n, label %run_ok_~n~T\nrun_cold_~:", n, len, ir_id("", most), idx)
+    let (at, debug) = (fe.at, fe.debug)
+    bounds_branch(mut out, mut fe, idx, len)
+    for read in run.reads {
+        fe.at = read.at
+        fe.debug = read.debug
+        let x = fresh_tmp(mut fe)
+        emit_ir2(mut out, fe, "  %run_i_~n = add i64 ~0, ~1\n", x, idx, ir_id("", read.ahead))
+        if read.ahead == most {
+            // The run failed and every read before this one passed.
+            rt_bounds_trap_idx(mut out, mut fe, ir_id("%run_i_", x), len)
+            break
+        }
+        bounds_branch(mut out, mut fe, ir_id("%run_i_", x), len)
+    }
+    fe.at = at
+    fe.debug = debug
+    emit_ir0(mut out, fe, "run_ok_~:", n)
+    run.checked = true
+    fe.index_run = .Some(run)
+    true
+}
