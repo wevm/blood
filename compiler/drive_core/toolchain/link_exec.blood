@@ -1049,7 +1049,9 @@ priv fn link_objects_staged(
                 if !used_inline_objs {
                     link_stage_response(linked, inputs, scratch)?
                 }
-                run_link_command(cmd, target, plan.out_path)?
+                if !(wasm && link_wasm_lto(linked, eff_inputs, resolved_cc, cc_prog, scratch_dir, link_out)) {
+                    run_link_command(cmd, target, plan.out_path)?
+                }
                 LinkRunOutcome.Ok
             } catch {
                 std.os.Errno { code } => LinkRunOutcome.Io { code }
