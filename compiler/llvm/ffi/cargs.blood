@@ -762,7 +762,6 @@ pub fn c_push_entry_alloca_init(mut fe: FnEmitter, name: str, ty: str, align: u6
 
 /// The cells the walk took so far, leaving none behind.
 pub fn take_entry_allocas(mut fe: FnEmitter) -> Vec<IrAlloca> {
-    fe.has_buf_cow_tmp = false
     std.mem.take(mut fe.allocas)
 }
 

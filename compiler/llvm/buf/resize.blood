@@ -149,7 +149,7 @@ priv fn push_buf_pop(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mu
         emit_ir1(mut out, fe, "  br i1 %bosh_~n, label %bo_cow_~n, label %bo_uniq_~n~T\nbo_uniq_~:  %bonl_~n_lp = getelementptr inbounds ~h, ptr ~0, i64 0, i32 1\n  store i64 %bonl_~n, ptr %bonl_~n_lp, align 8\n  br label %bo_done_~n\nbo_cow_~:", n, p)
         let bt: str = ir_id("boc_", n)
         let bl: str = ir_id("%bonl_", n)
-        let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: bt, p, ptr: ph, len: bl, cap: pc, sym: cow_sym, site: cow_site })
+        let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: bt, p, ptr: ph, len: bl, sym: cow_sym, site: cow_site })
         glue_retain(mut out, mut fe, c, m, mut memo, elem, reg_cell(fe, dst))?
         emit_ir0(mut out, fe, "  br label %bo_done_~n\nbo_done_~:", n)
     }
@@ -185,7 +185,7 @@ priv fn push_buf_truncate(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModul
         buf_handle_store(mut out, fe, BufHandleSpec { tag: ir_id("%btzs_", n), p, ptr: "null", len: "0", cap: "0" })
         emit_ir0(mut out, fe, "  br label %bt_done_~n\nbt_copy_~:", n)
         let bt: str = ir_id("btc_", n)
-        let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: bt, p, ptr: uh, len: want, cap, sym: cow_sym, site: cow_site })
+        let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: bt, p, ptr: uh, len: want, sym: cow_sym, site: cow_site })
         emit_ir0(mut out, fe, "  br label %bt_done_~n\nbt_uniq_~:", n)
     }
     if elem_owns {

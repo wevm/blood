@@ -687,12 +687,12 @@ test "BufTruncate and BufDropFrom over a buffer of Result<f64, BigErr> keep vali
     assert trunc_ir.contains("%bt_latch_") && trunc_ir.contains("edrp_")
     assert drop_ir.contains("%bdf_latch_") && drop_ir.contains("edrp_")
     let cow_sym = memo_fn_symbol(m, memo, cow_def)?
-    let cow_call = std.text.split_once(trunc_ir, " = call ptr ")?.after
+    let cow_call = std.text.split_once(trunc_ir, " = call fastcc { ptr, i64, i64 } ")?.after
     let cow_site = std.text.split_once(cow_call, "(")?.before
     let ir: str = ""
     emit_struct_typedefs(mut ir, m, mut memo)
     emit_enum_typedefs(mut ir, m, mut memo)
-    ir.push("declare fastcc ptr $cow_sym(i64, i64, i64, i64, i64, i64, i64)\ndeclare ptr $cow_site(ptr nonnull, i64, i64, ptr)\n")
+    ir.push("declare fastcc ptr $cow_sym(i64, i64, i64, i64, i64, i64, i64)\ndeclare fastcc { ptr, i64, i64 } $cow_site(ptr, i64, ptr)\n")
     for r in fe.traps.sites { if !ir.contains("${r.key} =") { ir.push("${r.key} = external constant i8\n") } }
     for gi in 0..fe.glue.len() {
         let gt = memo_glue_tag(m, memo, gi, fe.glue[gi])?

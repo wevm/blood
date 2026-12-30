@@ -1633,7 +1633,7 @@ priv fn push_cow_hoist_precheck(mut out: str, mut fe: FnEmitter, c: FnCtx, m: Bi
         }
     }
     let cow_tag: str = "cwc_${n}_"
-    let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p: p_k, ptr: hdr_k, len: len_k, cap: cap_k, sym, site })
+    let _ = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p: p_k, ptr: hdr_k, len: len_k, sym, site })
     fe.debug = saved_dbg
     fe.at = saved_at
     push_ir_br(mut out, fe, next_lbl)

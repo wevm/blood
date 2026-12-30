@@ -190,9 +190,6 @@ pub struct FnEmitter {
     atom_orders: AtomOrderCache = AtomOrderCache {}
     /// Loop-hoisted static-buffer keys detached from `.rodata` for the block being emitted.
     cow_active: Vec<CowBufKey> = Vec.new()
-    /// Whether the shared 24-byte `%buf_cow_tmp` entry alloca has been pushed since the last
-    /// [[take_entry_allocas]].
-    priv has_buf_cow_tmp: bool = false
     /// The underflow check that a later bounds check in this block reports ([[owed_underflow_at]]).
     owed_underflow: Option<OwedUnderflow> = Option<OwedUnderflow>.None
     /// The reads whose bounds one check covers, from the first of them to the last ([[index_run_at]]).

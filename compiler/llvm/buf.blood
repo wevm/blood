@@ -3,7 +3,7 @@
 namespace compiler;
 
 /// The copy-on-write glue for `ty` and this op's allocation site: the cold copy calls
-/// `@__blood_buf_cow_<tag>(ptr, i64, i64, ptr site)` directly, with no per-site wrapper.
+/// `@__blood_buf_cow_<tag>(ptr data, i64 len, ptr site)` directly, with no per-site wrapper.
 pub fn buf_cow_at(mut fe: FnEmitter, c: FnCtx, m: BirModule, mut memo: EmitMemo, ty: u32) -> (str, str) fails { BodyGap } {
     let id = glue_id(mut fe, c, m, mut memo.abi, ty, .BufCow)
     let tag = memo_glue_tag(m, memo, id, ty)?
@@ -126,33 +126,18 @@ pub fn buf_handle_store(mut out: str, fe: FnEmitter, spec: BufHandleSpec) {
 }
 
 /// Borrowed IR names and allocation metadata for [[buf_cow_copy]].
-priv struct BufCowSpec { priv tag: view str, priv p: view str, priv ptr: view str, priv len: view str, priv cap: view str, priv sym: view str, priv site: view str }
+priv struct BufCowSpec { priv tag: view str, priv p: view str, priv ptr: view str, priv len: view str, priv sym: view str, priv site: view str }
 
-/// Copies a place's static (`cap == 0`) block onto the heap through one shared, lifetime-scoped
-/// 24-byte entry-block handle temp per function: the place's own address never reaches the
-/// runtime call, so its `{ ptr, len, cap }` stays register-promoted, and functions with many
-/// `buf_cow` sites reuse a single stack slot. Answers the copied data.
+/// Copies a place's static (`cap == 0`) block onto the heap. The data, the length and the handle
+/// that comes back all travel in registers: the place's own address never reaches the call, so its
+/// `{ ptr, len, cap }` stays register-promoted. Answers the copied data.
 priv fn buf_cow_copy(mut out: str, mut fe: FnEmitter, spec: BufCowSpec) -> str {
-    let BufCowSpec { tag, p, ptr, len, cap, sym, site } = spec
+    let BufCowSpec { tag, p, ptr, len, sym, site } = spec
     let ht = handle_ty()
-    let tmp = "%buf_cow_tmp"
-    if !fe.has_buf_cow_tmp {
-        fe.has_buf_cow_tmp = true
-        c_push_entry_alloca(mut fe, tmp, ht, 8)
-        push_lifetime_decls(mut fe.traps.sites)
-    }
-    inst_ir1(mut out, fe, "  call void @llvm.lifetime.start.p0(i64 24, ptr ~0)", tmp)
-    let ci_tag = "%${tag}ci"
-    buf_handle_store(mut out, fe, BufHandleSpec { tag: ci_tag, p: tmp, ptr, len, cap })
     // Keep the call without `cold`: `~T` weights dynamic guards cold, whereas `cold` spreads to
     // callers when `cap == 0` is proved taken (matching buffer grows and #3485).
-    inst_ir4(
-        mut out, fe,
-        "  %~0cc = call ptr ~1(ptr nonnull nocapture %buf_cow_tmp, i64 ~2, i64 ~2, ptr ~3)",
-        tag, sym, len, site,
-    )
-    inst_ir3(mut out, fe, "  %~0cv = load ~1, ptr ~2, align 8", tag, ht, tmp)
-    inst_ir1(mut out, fe, "  call void @llvm.lifetime.end.p0(i64 24, ptr ~0)", tmp)
+    let args = "ptr $ptr, i64 $len, ptr $site"
+    inst_ir4(mut out, fe, "  %~0cv = call fastcc ~1 ~2(~3)", tag, ht, sym, args)
     inst_ir2(mut out, fe, "  %~0cd = extractvalue ~1 %~0cv, 0", tag, ht)
     if fe.ptr_width is PtrWidth.B32 { push_ir_store(mut out, fe, "i64", "0", p, 8) }
     inst_ir3(mut out, fe, "  store ~0 %~1cv, ptr ~2, align 8", ht, tag, p)
@@ -171,7 +156,7 @@ pub fn buf_static_guard(mut out: str, mut fe: FnEmitter, tag: str, n: u64, p: st
     inst_ir3(mut out, fe, "  br i1 %~0sh_~1, label %~0_cow_~1, label %~2~T", tag, nid, join)
     out.push(tag); push_ir_label_id(mut out, "_cow_", n)
     let cow_tag: str = "${tag}c_$n"
-    let copy = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p, ptr, len, cap, sym, site })
+    let copy = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p, ptr, len, sym, site })
     push_ir_br(mut out, fe, join)
     push_ir_label(mut out, join)
     emit_ir4(mut out, fe, "  %~0wh_~n = phi ptr [ ~1, %~2 ], [ ~3, %~0_cow_~n ]\n", n, tag, ptr, pred, copy)
@@ -246,7 +231,7 @@ pub fn push_buf_op(mut out: str, mut fe: FnEmitter, c: FnCtx, m: BirModule, mut 
                 inst_ir1(mut out, fe, "  br i1 %bssh_~0, label %bs_sh_~0, label %bs_un_~0~T", nid)
                 push_ir_label_id(mut out, "bs_sh_", n)
                 let cow_tag: str = "bsn_$n"
-                let cow = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p, ptr, len, cap, sym, site })
+                let cow = buf_cow_copy(mut out, mut fe, BufCowSpec { tag: cow_tag, p, ptr, len, sym, site })
                 if stack_handle { assume_buf_separate_storage(mut out, fe, cow, p) }
                 buf_write_item(mut out, mut fe, c, m, mut memo, "_sh", n, cow, elem, idx, true)?
                 inst_ir1(mut out, fe, "  br label %bs_done_~0", nid)

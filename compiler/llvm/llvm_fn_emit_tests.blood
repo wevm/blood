@@ -1899,7 +1899,7 @@ test "store_u16_le into a buf<u8> copies a static cap == 0 block to the heap bef
         assert out.contains("  %stb0_hv = load { ptr, i64, i64 }, ptr %slot_0, align 8")
         assert out.contains("icmp ult i64 %stb0_l, 2\n")
         assert out.contains("  %stbsh_0 = icmp eq i64 %stb0_c, 0\n")
-        assert out.contains("call ptr @__blood_buf_cow_0")
+        assert out.contains("call fastcc { ptr, i64, i64 } @__blood_buf_cow_0")
         assert out.contains("  %stbwh_0 = phi ptr [ %stb0_h, %stb_pre_0 ], [ %stbc_0cd, %stb_cow_0 ]\n")
         assert out.contains("  %stp_0 = getelementptr inbounds i8, ptr %stbwh_0, i64 %r_1\n")
         assert out.contains("store i16 %r_0, ptr %stp_0, align 1\n")
@@ -3357,7 +3357,7 @@ test "leaf and single-flat-leaf wrapper glue is alwaysinline with noinline slow 
     assert ir.contains("  %fpi = ptrtoint ptr %ptr to i64\n  call fastcc i8 ${buf_free_sym}(i64 %fpi, i64 %cap, i64 8) noinline\n")
     let copy_call = "call fastcc { i64, i64, i64 } ${copy_sym}"
     assert ir.contains("${copy_call}(i64 %oi, i64 %len, i64 %len, i64 8, i64 8, i64 1) noinline\n")
-    let cow_args = "(i64 %oi, i64 %alloc_len, i64 %copy_len, i64 8, i64 8, i64 %sitei) noinline\n"
+    let cow_args = "(i64 %oi, i64 %len, i64 %len, i64 8, i64 8, i64 %sitei) noinline\n"
     assert ir.contains("${copy_call}${cow_args}")
     assert !ir.contains(") cold")
     assert !ir.contains("ptrtoint ptr %p ")
@@ -3399,8 +3399,8 @@ test "leaf and single-flat-leaf wrapper glue is alwaysinline with noinline slow 
             ll.push("  call void @__blood_retain_${id_flat}(ptr nonnull %s)\n")
             ll.push("  %o = load ptr, ptr %s, align 8\n  ret ptr %o\n}\n")
             ll.push("define ptr @c_cow_buf(ptr %p, ptr %site) #0 {\nentry:\n")
-            ll.push("  %o = call nonnull ptr @__blood_buf_cow_${id_flat}(")
-            ll.push("ptr nonnull nocapture %p, i64 4, i64 4, ptr %site)\n  ret ptr %o\n}\n")
+            ll.push("  %v = call fastcc { ptr, i64, i64 } @__blood_buf_cow_${id_flat}(")
+            ll.push("ptr %p, i64 4, ptr %site)\n  %o = extractvalue { ptr, i64, i64 } %v, 0\n  ret ptr %o\n}\n")
             ll.push("attributes #0 = { nounwind }\n")
             let summary = clang_o3_define_attrs(cc, ll)?
             let ok = summary.contains("@c_drop_str(")
