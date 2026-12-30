@@ -113,7 +113,7 @@ test "a Wasm unit asks for the underflow through one cold call that takes the wr
     assert !ir.contains("  %uf_") && !ir.contains("call { i64, i1 } @llvm.usub.with.overflow.i64(")
     // The handler traps from `2^64 - k` up and returns below it.
     let rt = str.with_capacity(65536)
-    push_freestanding_traps_and_fail(mut rt, "", RtTrapOptions { unchecked: false, library: false, ignore_site: false })
+    push_freestanding_traps_and_fail(mut rt, LlvmTarget.Wasm32Unknown, "", RtTrapOptions { unchecked: false, library: false, ignore_site: false })
     assert rt.contains("%wrapped = icmp uge i64 %idx, %min\n")
 }
 
