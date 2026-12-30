@@ -860,8 +860,11 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
         BirOp.BufPush { .. } if is_nofull_push(run.flow.nofull_pushes, at) => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at], true)?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
-        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if in_index_run(run.state, dst) =>
-            push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
+        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if in_index_run(run.state, dst) => {
+            // `lhs` may be a difference that wrapped and still owes its trap, and the sum then wraps back.
+            let sum = if run.state.owed_underflow is .Some { BirBinOp.IntAddWrap } else { BirBinOp.IntAddNoWrap }
+            push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: sum, lhs, rhs })?
+        }
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntSubChecked, lhs, rhs } if in_index_run(run.state, dst) =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntSubNoWrap, lhs, rhs })?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntSubChecked, lhs, rhs } if run.state.owed_underflow is .Some(owed) && owed.sub == dst =>

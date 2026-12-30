@@ -89,6 +89,21 @@ test "a read keeps its own guard when something could change or run before it" {
     assert ir_runs(far)? == 0
 }
 
+test "a step in a run promises nothing while an underflow is owed" {
+    // `x = i - 3`, then `st[i - 2]`, `st[x + 3]`, `st[x]`. At `i = 2` the first two are in bounds and `x`
+    // wrapped, so `x + 3` wraps back. Its trap comes only from the last read.
+    let ops: Vec<BirOp> = [load_reg(0, 1)]
+    ir_step(mut ops, 1, 0, -3)
+    ir_step(mut ops, 3, 0, -2)
+    ops.push(uf_read(5, 3, 1, .Checked))
+    ir_step(mut ops, 6, 1, 3)
+    ops.push(uf_read(8, 6, 1, .Checked))
+    ops.push(uf_read(9, 1, 1, .Checked))
+    let ir = uf_ir(ops, 9)?
+    assert std.text.count(ir, "@llvm.usub.sat.i64(i64 %") == 1 && ir.contains("  %uf_")
+    assert ir.contains(" = add i64 %r_1, ") && !ir.contains(" = add nuw i64 %r_1, ")
+}
+
 /// Runs the reads at offsets `AT` from `sp` for every length up to 4 and each `sp` around the edges, and
 /// checks their sum or the first trap against separate checks.
 priv const IR_JUDGE_C: str = "#include <setjmp.h>

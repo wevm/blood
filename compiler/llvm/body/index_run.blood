@@ -138,7 +138,8 @@ pub fn index_run_at(run: FnEmit, m: BirModule, b: u64, j: u64, at: u64) -> Optio
     .Some(IndexRun { checked: false, reads, done: 0, steps })
 }
 
-/// Whether the open run's check showed that the step defining `reg` does not wrap.
+/// Whether the open run's check showed that the step defining `reg` does not wrap. An addition to a
+/// difference that owes its underflow trap is the exception: it can wrap back to a valid index.
 pub fn in_index_run(fe: FnEmitter, reg: u32) -> bool { fe.index_run is .Some(run) && run.checked && run.steps.contains(reg) }
 
 /// Emits what the bounds check on `idx` becomes inside a run and returns `true`, or returns `false`
