@@ -356,7 +356,7 @@ priv const INDIRECT_SYMBOL_TOKEN: str = "@indirect"
 
 /// Whether one `symbols` entry admits `name`: the exact name, or a trailing-`*` prefix glob
 /// (except `INDIRECT_SYMBOL_TOKEN`, which requires an exact `"@indirect"` grant).
-priv fn pkg_symbol_admitted(symbols: Vec<str>, name: str) -> bool {
+pub fn pkg_symbol_admitted(symbols: Vec<str>, name: str) -> bool {
     let exact_only = name == INDIRECT_SYMBOL_TOKEN
     for s in symbols {
         if !exact_only && s.ends_with("*") { let cut: u64 = s.len() - 1; if name.starts_with(s[0u64..cut]) { break true } }

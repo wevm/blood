@@ -1104,6 +1104,35 @@ test "K2 build targets admit wasm, Apple app, library, header, IR and state flag
     assert bad_rule is Option.Some(why) && why.contains("unrecognized target 'linux-armv7'") && why.contains("\nsupported: ") && why.contains("linux-x64") && why.contains("android-arm64")
 }
 
+test "a wasm32 link keeps the C of a package whose extern service alone is called" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        let dir = std.os.temp_dir(sse_tmp(), "b2-wasm-called")?
+        defer { std.os.remove_all(dir) ?? () }
+        let root = "$dir/ws"
+        tgt_write("$root/workspace.blood", "Workspace { members: [\"app\", \"deps/two\", \"deps/idle\"] }\n")?
+        tgt_write("$root/app/package.blood", """
+Package {
+    name: "app"
+    deps: [Dep { name: "two", allow_ffi: true }, Dep { name: "idle", allow_ffi: true }]
+}
+""")?
+        tgt_write("$root/app/main.blood", "namespace app;\npub fn main() {\n    let _ = provide { two.C } { two.C.twice(21u32) }\n}\n")?
+        for (name, c) in [("two", "unsigned two_twice(unsigned x) { return 2 * x; }\n"), ("idle", "#error a package nothing calls must not be compiled\n")] {
+            tgt_write("$root/deps/$name/package.blood", "Package {\n    name: \"$name\"\n    src: \"src\"\n    ffi: Ffi { symbols: [\"${name}_*\"], common: Link { c_sources: [\"c/$name.c\"] } }\n}\n")?
+            tgt_write("$root/deps/$name/src/$name.blood", "namespace $name;\npub extern service C { fn twice(x: u32) -> u32 = \"${name}_twice\"; }\n")?
+            tgt_write("$root/deps/$name/c/$name.c", c)?
+        }
+        if std.os.linux() { assert bp_have_wasm_ld() }
+        if !bp_have_wasm_ld() { return }
+        // The second run answers from the saved product, whose filter must keep the same C.
+        for _ in 0..2 {
+            let cmd = Command.Build { entry: "app.main", out: "$dir/app.wasm", target: "wasm32-unknown-unknown" }
+            let run = tgt_run(tgt_inv("$dir/db", cmd), root)?
+            if run.code != 0 { assert run.text == "" }
+        }
+    }
+}
+
 test "K2 wasm uses reached manifest directories before LLVM emission" {
     provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
         let dir = std.os.temp_dir(sse_tmp(), "b2-wasm-native")?

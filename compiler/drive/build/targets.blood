@@ -811,3 +811,37 @@ pub fn qv2_reached_packages(link: blood.query.LinkInputs, pkgs: Vec<blood.PkgMet
     }
     out
 }
+
+/// The packages of `spec` that hold a C function `prog` names, by the `ffi.symbols` their manifests
+/// admit. A program may call a dependency's `extern service` and reach none of its Blood functions,
+/// so [[qv2_reached_packages]] alone would drop the C that defines the call. A manifest or a body
+/// this cannot read keeps the package.
+pub fn qv2_called_packages(mut disk: blood.drive_core.Disk, prog: blood.query.ClosedBundle, spec: blood.emit.NativeLinkSpec) -> Vec<str> needs { std.os.Libc } {
+    let native: Vec<blood.drive_core.NativeUnitGroup> = [u.clone() for u in spec.units if u.sources.len() != 0]
+    if native.len() == 0 { return [] }
+    let called = Set.new<str>()
+    for node in prog.graph_nodes {
+        if node.summary.flags.bits & blood.query.UNIT_FLAG_CCALL == 0 { continue }
+        let .Some(at) = prog.unit_by_id.get_cloned(node.summary.id) else { continue }
+        let .Some(body) = (try blood.link.decode_unit_body(prog.units[at].unit)).ok() else {
+            return [u.pkg.clone() for u in native]
+        }
+        for block in body.blocks {
+            for inst in block.insts {
+                if inst.op is compiler.BirOp.CCall { sig, .. } { let _ = called.insert(sig.symbol.clone()) }
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for u in native {
+        let path = "${u.root}/package.blood"
+        let admits = match (try blood.drive_core.pkg_read_package(mut disk, path)).ok() {
+            .Some(manifest) => for name in called.items_view() {
+                if manifest.ffi is .Some(ffi) && blood.drive_core.pkg_symbol_admitted(ffi.symbols, name) { break true }
+            } else { false }
+            .None => true
+        }
+        if admits { out.push(u.pkg.clone()) }
+    }
+    out
+}
