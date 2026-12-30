@@ -1171,6 +1171,10 @@ priv shareable extern service RtPoolEnvSys {
     @target(os: "macos") priv fn sysctl(mut mib: DarwinMib3, namelen: u32, oldp: u64, mut oldlenp: u64, newp: u64, newlen: u64) -> i32 = "sysctl";
 }
 
+/// Whether none of the eight bytes of `w` is NUL.
+@overflow(wrap)
+priv fn pool_env_word_no_nul(w: u64) -> bool { ((w - 0x0101010101010101u64) & ~w & 0x8080808080808080u64) == 0u64 }
+
 /// Reads `fd` in 512-byte stack chunks feeding [[PoolEnvScan]] until `Done`, real EOF, an error,
 /// an impossible `read` count, or `max_bytes`; retries `EINTR` up to [[POOL_ENV_EINTR_MAX]]. Does
 /// not close `fd`: the caller owns it. Fails closed to `0` on error, when `max_bytes == 0`, or
@@ -1191,6 +1195,9 @@ priv fn pool_env_limit_fd_capped(fd: i32, max_bytes: u64) -> u64 {
             let next: PoolEnvScan = loop (i: u64 = 0u64, s: PoolEnvScan = cur) {
                 if i >= got {
                     break s
+                } else if s is PoolEnvScan.Skip && (i & 7u64) == 0u64 && got - i >= 8u64 && pool_env_word_no_nul(chunk.words[i >> 3u64]) {
+                    // Only a NUL ends `Skip`, so pass eight bytes at a time until one turns up.
+                    continue(i + 8u64, s)
                 } else {
                     let b: u8 = ((chunk.words[i >> 3u64] >> ((i & 7u64) << 3u64)) & 255u64).to_u8();
                     let ns: PoolEnvScan = pool_env_scan_byte(s, b, EnvCase.Exact);
