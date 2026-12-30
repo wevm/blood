@@ -414,8 +414,12 @@ test "sg_trait_op: a read-only Fs or Stdio op through a stateless layer is worke
 test "sg_worker_io: rejects custom stateless user layers, priv spoofs, cross-wired layers, descriptor ops, Fs.open and list_unsorted" {
     let fs_lin = blood.ingest.BindKey.lineage(blood.ingest.bind_key_of_store_name("std.sys.SystemFs"), 0)
     let io_lin = blood.ingest.BindKey.lineage(blood.ingest.bind_key_of_store_name("std.sys.SystemStdio"), 0)
+    let join_lin = blood.ingest.BindKey.lineage(blood.ingest.bind_key_of_store_name("std.tasks.Task.join"), 0)
+    let join_ok_lin = blood.ingest.BindKey.lineage(blood.ingest.bind_key_of_store_name("std.tasks.Task.join_ok"), 0)
     assert STD_SYS_SYSTEM_FS_SUBJECT == blood.DefSubject.Definition { hi: fs_lin.hi, lo: fs_lin.lo }
     assert STD_SYS_SYSTEM_STDIO_SUBJECT == blood.DefSubject.Definition { hi: io_lin.hi, lo: io_lin.lo }
+    assert STD_TASKS_TASK_JOIN_SUBJECT == blood.DefSubject.Definition { hi: join_lin.hi, lo: join_lin.lo }
+    assert STD_TASKS_TASK_JOIN_OK_SUBJECT == blood.DefSubject.Definition { hi: join_ok_lin.hi, lo: join_ok_lin.lo }
     let fs = STD_SYS_FS_ORIGIN
     let ops: Vec<str> = ["read", "read_into", "read_text", "list", "stat", "exists", "read_some", "read_at", "size", "close", "open", "list_unsorted"]
     // The 6 path-based read-only SystemFs ops stay accepted.
@@ -1801,9 +1805,9 @@ priv fn sct_slot_splice_cfg(move evs: Vec<blood.Evidence>, move site_evs: Vec<bl
 }
 
 test "ty_plain_state: requires implicit Copy and rejects owners, affine, params, borrows, raw pointers, and shells" {
-    assert tt_derived_origin("std.ffi", "Ptr") == STD_FFI_PTR_ORIGIN
-    assert tt_derived_origin("std.ffi", "MutPtr") == STD_FFI_MUT_PTR_ORIGIN
-    assert tt_derived_origin("std.ffi", "CFn") == STD_FFI_CFN_ORIGIN
+    assert tt_derived_origin("std.ffi", "Ptr") == blood.STD_FFI_PTR_ORIGIN
+    assert tt_derived_origin("std.ffi", "MutPtr") == blood.STD_FFI_MUT_PTR_ORIGIN
+    assert tt_derived_origin("std.ffi", "CFn") == blood.STD_FFI_CFN_ORIGIN
     assert tt_derived_origin("std.ffi", "Ctx") == blood.STD_FFI_CTX_ORIGIN
     assert tt_derived_origin("std.rt", "WinPtr") == STD_RT_WIN_PTR_ORIGIN
 
@@ -1858,9 +1862,15 @@ test "ty_plain_state: requires implicit Copy and rejects owners, affine, params,
             ownership: blood.DeclOwnership.Copy,
         },
     }
-    let ptr_s = sct_one_field_struct(STD_FFI_PTR_ORIGIN, [g1.clone()], [u64_ty.clone()], 0, blood.DeclOwnership.Copy, false)
-    let mptr_s = sct_one_field_struct(STD_FFI_MUT_PTR_ORIGIN, [g1.clone()], [u64_ty.clone()], 0, blood.DeclOwnership.Copy, false)
-    let cfn_s = sct_one_field_struct(STD_FFI_CFN_ORIGIN, [g1], [u64_ty.clone()], 0, blood.DeclOwnership.Copy, false)
+    let ptr_s = sct_one_field_struct(
+        blood.STD_FFI_PTR_ORIGIN, [g1.clone()], [u64_ty.clone()], 0, .Copy, false,
+    )
+    let mptr_s = sct_one_field_struct(
+        blood.STD_FFI_MUT_PTR_ORIGIN, [g1.clone()], [u64_ty.clone()], 0, .Copy, false,
+    )
+    let cfn_s = sct_one_field_struct(
+        blood.STD_FFI_CFN_ORIGIN, [g1], [u64_ty.clone()], 0, .Copy, false,
+    )
     let ctx_s = sct_one_field_struct(
         blood.STD_FFI_CTX_ORIGIN, [], [u64_ty.clone()], 0, .Copy, false,
     )
@@ -1977,7 +1987,19 @@ test "cfg_has_elided_nonplain_layer_state: inspects Callee.Slot splice evidence 
     let ext = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [i64_ty.clone()] }, node: blood.SigNode.Service { origin: blood.NominalOrigin { a: 98, b: 2 }, ops: [ext_op], foreign: true } }
     let plain_s = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [u64_ty.clone()] }, node: blood.SigNode.Struct { origin: blood.NominalOrigin { a: 98, b: 3 }, fields: [blood.SigField { name: "v", ty: sct_ty(0), has_default: false, private: false }], ownership: blood.DeclOwnership.Copy, interior_mut: false } }
     let affine_s = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [u64_ty.clone()] }, node: blood.SigNode.Struct { origin: blood.NominalOrigin { a: 98, b: 4 }, fields: [blood.SigField { name: "v", ty: sct_ty(0), has_default: false, private: false }], ownership: blood.DeclOwnership.Affine, interior_mut: false } }
-    let ptr_s = blood.Sig { hash: blood.zero_hash(), generics: [blood.SigGeneric { bounds: [] }], types: blood.Types { nodes: [u64_ty.clone()] }, node: blood.SigNode.Struct { origin: STD_FFI_PTR_ORIGIN, fields: [blood.SigField { name: "addr", ty: sct_ty(0), has_default: false, private: true }], ownership: blood.DeclOwnership.Copy, interior_mut: false } }
+    let ptr_s = blood.Sig {
+        hash: blood.zero_hash(),
+        generics: [blood.SigGeneric { bounds: [] }],
+        types: blood.Types { nodes: [u64_ty.clone()] },
+        node: .Struct {
+            origin: blood.STD_FFI_PTR_ORIGIN,
+            fields: [blood.SigField {
+                name: "addr", ty: sct_ty(0), has_default: false, private: true,
+            }],
+            ownership: .Copy,
+            interior_mut: false,
+        },
+    }
     let copy_tr = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [] }, node: blood.SigNode.Trait { origin: tt_derived_origin("std", "Copy"), ops: [] } }
     let plain_l = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [u64_ty.clone()] }, node: blood.SigNode.Layer { services: [blood.SlotPath { slots: [0] }], self_ty: Option<blood.TyId>.None, params: [], needs: [], ambient_caps: 0u32, state: [blood.SigStateField { name: "k", ty: sct_ty(0) }] } }
     let affine_l = blood.Sig { hash: blood.zero_hash(), generics: [], types: blood.Types { nodes: [blood.TyNode.Named { slot: blood.SlotPath { slots: [0] }, args: [] }] }, node: blood.SigNode.Layer { services: [blood.SlotPath { slots: [1] }], self_ty: Option<blood.TyId>.None, params: [], needs: [], ambient_caps: 0u32, state: [blood.SigStateField { name: "a", ty: sct_ty(0) }] } }

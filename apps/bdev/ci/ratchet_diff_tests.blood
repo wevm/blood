@@ -1961,7 +1961,7 @@ test "run_ci_ratchet_diff --ratchet folder-shape: worktree, commit, untracked, d
             "--scope", "compiler", "--root", repo.root.clone(),
         ]) == 2u8
         let err_flag: str = std.sys.Stdio.Capture.stderr_text()?
-        assert err_flag.contains("--scope requires --ratchet lint or symbol")
+        assert err_flag.contains("--scope requires --ratchet lint, symbol, or pub-bytes")
 
         // 2. Non-counted edit (README.md + *_tests.blood) hits clean fast-path (changed_files=0).
         repo.write("README.md", "updated
@@ -2097,7 +2097,7 @@ test "ratchet_diff --ratchet symbol validates CLI flags with specific diagnostic
             (["--base", "dev", "--ratchet", "symbol", "--symbol", "a..b"], "invalid --symbol 'a..b'"),
             (["--base", "dev", "--ratchet", "symbol", "--symbol", "a/b"], "invalid --symbol 'a/b'"),
             (["--base", "dev", "--ratchet", "std-silent-clone", "--symbol", "std.bytes.Bytes"], "--symbol requires --ratchet symbol"),
-            (["--base", "dev", "--ratchet", "std-silent-clone", "--scope", "pkg"], "--scope requires --ratchet lint or symbol"),
+            (["--base", "dev", "--ratchet", "std-silent-clone", "--scope", "pkg"], "--scope requires --ratchet lint, symbol, or pub-bytes"),
             (["--base", "dev", "--ratchet", "symbol", "--symbol", "std.bytes.Bytes", "--blood", "blood"], "lint options require --ratchet lint"),
         ]
         for pair in cases {
@@ -2328,6 +2328,43 @@ test "ratchet_diff_findings: count-bearing lint rules flag growth and allow equa
         [],
     )
     assert r_drop.added == 0u64 && r_drop.resolved == 1u64
+
+    // Updated bool_param_flag (function/operation, read/mut/both) and too_many_params templates.
+    let tail: str = " parameters; multiple boolean flags are easy to transpose at call sites"
+    let r_new_grow: RatchetDiffReport = ratchet_diff_findings(
+        [
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.f", 1u64, "function `pkg.f` takes 2 `bool` and 2 `mut bool`${tail}"),
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.g", 2u64, "function `pkg.g` takes 2 `bool`${tail}"),
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.Fs", 3u64, "operation `pkg.Fs.raw` takes 2 `mut bool`${tail}"),
+            rd_mk_finding("too_many_params", "pkg/a.blood", "pkg.h", 4u64, "function `pkg.h` takes 12 parameters (advice threshold is 12)"),
+        ],
+        [
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.f", 1u64, "function `pkg.f` takes 2 `bool` and 3 `mut bool`${tail}"),
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.g", 2u64, "function `pkg.g` takes 2 `bool` and 2 `mut bool`${tail}"),
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.Fs", 3u64, "operation `pkg.Fs.raw` takes 3 `mut bool`${tail}"),
+            rd_mk_finding("too_many_params", "pkg/a.blood", "pkg.h", 4u64, "function `pkg.h` takes 13 parameters (advice threshold is 12)"),
+        ],
+        [],
+        [],
+    )
+    assert r_new_grow.added == 4u64 && r_new_grow.resolved == 0u64
+
+    let r_new_shrink: RatchetDiffReport = ratchet_diff_findings(
+        [
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.f", 1u64, "function `pkg.f` takes 3 `bool` and 2 `mut bool`${tail}"),
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.Fs", 2u64, "operation `pkg.Fs.open` takes 2 `bool` and 2 `mut bool`${tail}"),
+            rd_mk_finding("too_many_params", "pkg/a.blood", "pkg.h", 3u64, "function `pkg.h` takes 13 parameters (advice threshold is 12)"),
+        ],
+        [
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.f", 1u64, "function `pkg.f` takes 2 `bool` and 2 `mut bool`${tail}"),
+            rd_mk_finding("bool_param_flag", "pkg/a.blood", "pkg.Fs", 2u64, "operation `pkg.Fs.open` takes 2 `bool`${tail}"),
+            rd_mk_finding("too_many_params", "pkg/a.blood", "pkg.h", 3u64, "function `pkg.h` takes 12 parameters (advice threshold is 12)"),
+        ],
+        [],
+        [],
+    )
+    assert r_new_shrink.added == 0u64 && r_new_shrink.resolved == 0u64
+
 }
 
 test "ratchet-diff --ratchet lint: --enforce-rule, metric drift fail-closed, and --scope pkg/apps" {
@@ -2432,11 +2469,34 @@ test "ratchet-diff --ratchet lint: --enforce-rule, metric drift fail-closed, and
             "--ratchet", "lint", "--base", "base", "--head", "HEAD", "--root", repo.root.clone(),
             "--enforce-rule", "bool_param_flag", "--head-json", bad_j.clone(), "--base-json", empty_j.clone(),
         ]) == 2u8
-        assert release_write(bad_j, "{\"count\":1,\"warnings\":0,\"advice\":1,\"findings\":[{\"rule\":\"large_copy_struct\",\"severity\":\"advice\",\"def_name\":\"lib.S\",\"span\":{\"file\":\"pkg/lib/a.blood\",\"line\":1},\"message\":\"`@derive(Copy)` struct `lib.S` is 99999999999999999999999 bytes (limit 64 bytes)\"}]}") is .Ok(_)
+        let bad_cases: [(str, str); 7] = [
+            ("large_copy_struct", "`@derive(Copy)` struct `lib.S` is 99999999999999999999999 bytes (limit 64 bytes)"),
+            ("bool_param_flag", "function `lib.f` takes 2 `bool` and 2 `bool` parameters; multiple boolean flags are easy to transpose at call sites"),
+            ("bool_param_flag", "function `lib.f` takes 2 `bool` parameters (extra)"),
+            ("bool_param_flag", "method `lib.f` takes 2 `bool` parameters; multiple boolean flags are easy to transpose at call sites"),
+            ("bool_param_flag", "function `` takes 2 `bool` parameters; multiple boolean flags are easy to transpose at call sites"),
+            ("bool_param_flag", "function `lib.f` takes 18446744073709551615 `bool` and 1 `mut bool` parameters; multiple boolean flags are easy to transpose at call sites"),
+            ("too_many_params", "function `lib.f` has 12 parameters"),
+        ]
+        for bc in bad_cases {
+            assert release_write(bad_j, "{\"count\":1,\"warnings\":0,\"advice\":1,\"findings\":[{\"rule\":\"${bc.0}\",\"severity\":\"advice\",\"def_name\":\"lib.f\",\"span\":{\"file\":\"pkg/lib/a.blood\",\"line\":1},\"message\":\"${bc.1}\"}]}") is .Ok(_)
+            assert run_ci_ratchet_diff([
+                "--ratchet", "lint", "--base", "base", "--head", "HEAD", "--root", repo.root.clone(),
+                "--include-advice", "--head-json", bad_j.clone(), "--base-json", empty_j.clone(),
+            ]) == 2u8
+        }
+        // Valid new bool_param_flag (operation + combined) and too_many_params pass JSON parsing and report added=2.
+        assert release_write(bad_j, FixtureRepo.join_lines([
+            "{\"count\":2,\"warnings\":0,\"advice\":2,\"findings\":[",
+            "{\"rule\":\"bool_param_flag\",\"severity\":\"advice\",\"def_name\":\"lib.Fs\",\"span\":{\"file\":\"pkg/lib/a.blood\",\"line\":1},\"message\":\"operation `lib.Fs.open` takes 2 `bool` and 3 `mut bool` parameters; multiple boolean flags are easy to transpose at call sites\"},",
+            "{\"rule\":\"too_many_params\",\"severity\":\"advice\",\"def_name\":\"lib.h\",\"span\":{\"file\":\"pkg/lib/a.blood\",\"line\":2},\"message\":\"function `lib.h` takes 12 parameters (advice threshold is 12)\"}",
+            "]}",
+        ])) is .Ok(_)
         assert run_ci_ratchet_diff([
             "--ratchet", "lint", "--base", "base", "--head", "HEAD", "--root", repo.root.clone(),
-            "--include-advice", "--head-json", bad_j.clone(), "--base-json", empty_j.clone(),
-        ]) == 2u8
+            "--enforce-rule", "bool_param_flag", "--enforce-rule", "too_many_params",
+            "--head-json", bad_j.clone(), "--base-json", empty_j.clone(),
+        ]) == 1u8
         assert run_ci_ratchet_diff([
             "--ratchet", "lint", "--base", "base", "--root", repo.root.clone(),
             "--enforce-rule", "BadRule",
@@ -2449,5 +2509,174 @@ test "ratchet-diff --ratchet lint: --enforce-rule, metric drift fail-closed, and
             "--ratchet", "symbol", "--symbol", "std.Vec", "--base", "base", "--root", repo.root.clone(),
             "--enforce-rule", "bool_param_flag",
         ]) == 2u8
+    }
+}
+
+test "ratchet_diff --ratchet pub-bytes validates CLI flags" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let cases: [([str], str); 3] = [
+            (["--base", "dev", "--ratchet", "pub-bytes", "--symbol", "std.bytes.Bytes"], "--symbol requires --ratchet symbol"),
+            (["--base", "dev", "--ratchet", "pub-bytes", "--blood", "blood"], "lint options require --ratchet lint"),
+            (["--base", "dev", "--ratchet", "pub-bytes", "--enforce-rule", "bool_param_flag"], "lint options require --ratchet lint"),
+        ]
+        for pair in cases {
+            std.sys.Stdio.Capture.clear_stderr()
+            assert run_ci_ratchet_diff(pair.0) == 2u8
+            let err: str = std.sys.Stdio.Capture.stderr_text()?
+            assert err.contains(pair.1)
+        }
+    }
+}
+
+test "ratchet_diff --ratchet pub-bytes blocks new or widened pub Bytes APIs and allows drains, priv, renames, and splits" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Stdio.Capture } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("bdev-pub-bytes")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let repo: FixtureRepo = FixtureRepo { root: "${std.r#test.TempDir.path(dir)}/repo" }
+        std.sys.Fs.make_dir_all(repo.root)?
+        repo.git(["init", "-q", "--object-format=sha1", "--template="])
+        repo.write("pkg/a/a.blood", FixtureRepo.join_lines([
+            "namespace a",
+            "pub struct Buf { pub data: std.bytes.Bytes }",
+            "pub fn take(b: std.bytes.Bytes) -> u64 { 0 }",
+            "pub fn keep(b: std.bytes.Bytes) -> u64 { 1 }",
+        ]))
+        repo.write("std/s.blood", "namespace std.s\npub fn ok() -> u64 { 0 }\n")
+        repo.write("compiler/c.blood", "namespace c\npub fn ok() -> u64 { 0 }\n")
+        repo.git(["add", "."])
+        repo.commit("base")
+        repo.git(["branch", "-f", "base"])
+
+        // 1. Clean edit: priv fn, priv struct field, body use, comment, string const, unrelated
+        //    enum variant named Bytes, prefixed path, test file, and out-of-default-scope compiler/.
+        repo.write("pkg/a/a.blood", FixtureRepo.join_lines([
+            "namespace a",
+            "/// mentions std.bytes.Bytes in docs",
+            "pub const LABEL: str = \"std.bytes.Bytes\"",
+            "pub enum Kind { Bytes(Vec<u8>) }",
+            "pub struct Buf { pub data: std.bytes.Bytes, priv scratch: std.bytes.Bytes }",
+            "pub fn take(b: std.bytes.Bytes) -> u64 { let _ = std.bytes.Bytes.new(); 0 }",
+            "pub fn keep(b: std.bytes.Bytes) -> u64 { 1 }",
+            "pub fn other(x: foo.std.bytes.Bytes, y: std.bytes.BytesExt, z: foo . std . bytes . Bytes) -> u64 { 0 }",
+            "priv fn hidden(b: std.bytes.Bytes) -> std.bytes.Bytes { b }",
+        ]))
+        repo.write("pkg/a/a_tests.blood", "namespace a_tests\npub fn helper(b: std.bytes.Bytes) {}\n")
+        repo.write("pkg/a/helper_test.blood", "namespace a_test\npub fn helper(b: std.bytes.Bytes) {}\n")
+        repo.write("pkg/a/tests/helpers.blood", "namespace a_helpers\npub fn helper(b: std.bytes.Bytes) {}\n")
+        repo.write("compiler/c.blood", "namespace c\npub fn added(b: std.bytes.Bytes) -> u64 { 0 }\n")
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--base", "base", "--root", repo.root.clone(), "--json",
+        ]) == 0u8
+        let out_ok: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_ok.contains("\"rule\": \"pub-bytes\"")
+        assert out_ok.contains("\"status\": \"pass\"")
+        assert out_ok.contains("\"added\": 0")
+
+        // 2. Explicit --scope compiler catches the compiler/ addition.
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--scope", "compiler", "--base", "base",
+            "--root", repo.root.clone(), "--json",
+        ]) == 1u8
+        let out_comp: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_comp.contains("\"fn c.added\"")
+
+        // 3. New pub fn (even while deleting an old one), widened pub fn, and new pub struct field
+        //    all fail; --shadow reports shadow-fail with exit 0.
+        repo.write("pkg/a/a.blood", FixtureRepo.join_lines([
+            "namespace a",
+            "pub struct Buf { pub data: std.bytes.Bytes, pub extra: std.bytes.Bytes }",
+            "pub fn take(b: std.bytes.Bytes) -> std.bytes.Bytes { b }",
+            "pub fn brand_new() -> std.bytes.Bytes { std.bytes.Bytes.new() }",
+            "pub fn spaced(b: std . bytes . Bytes) -> u64 { 0 }",
+        ]))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--base", "base", "--root", repo.root.clone(), "--json",
+        ]) == 1u8
+        let out_fail: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_fail.contains("\"status\": \"fail\"")
+        assert out_fail.contains("\"added\": 4")
+        assert out_fail.contains("\"resolved\": 1")
+        assert out_fail.contains("\"struct a.Buf\"")
+        assert out_fail.contains("\"fn a.take\"")
+        assert out_fail.contains("\"fn a.brand_new\"")
+        assert out_fail.contains("\"fn a.spaced\"")
+
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--shadow", "--base", "base", "--root", repo.root.clone(), "--json",
+        ]) == 0u8
+        let out_shadow: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_shadow.contains("\"status\": \"shadow-fail\"")
+
+        // 4. Unqualified Bytes inside namespace std.bytes is rejected (and other.Bytes is not).
+        repo.write("std/bytes_extra.blood", FixtureRepo.join_lines([
+            "namespace std.bytes",
+            "pub fn sneak(b: Bytes) -> u64 { 0 }",
+            "pub fn spaced_qual(b: std . bytes . Bytes) -> u64 { 0 }",
+            "pub fn foreign(b: other.Bytes, c: other . Bytes) -> u64 { 0 }",
+        ]))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--scope", "std", "--base", "base",
+            "--root", repo.root.clone(), "--json",
+        ]) == 1u8
+        let out_bare: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_bare.contains("\"added\": 2")
+        assert out_bare.contains("\"fn std.bytes.sneak\"")
+        assert out_bare.contains("\"fn std.bytes.spaced_qual\"")
+        assert !out_bare.contains("\"fn std.bytes.foreign\"")
+        std.sys.Fs.remove("${repo.root}/std/bytes_extra.blood")?
+
+        // 5. Migration to Vec<u8> and deletion pass, reporting resolved counts.
+        repo.write("pkg/a/a.blood", FixtureRepo.join_lines([
+            "namespace a",
+            "pub struct Buf { pub data: Vec<u8> }",
+            "pub fn take(b: Vec<u8>) -> u64 { 0 }",
+        ]))
+        std.sys.Stdio.Capture.clear_stdout()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--base", "base", "--root", repo.root.clone(), "--json",
+        ]) == 0u8
+        let out_drain: str = std.sys.Stdio.Capture.stdout_text()?
+        assert out_drain.contains("\"added\": 0")
+        assert out_drain.contains("\"resolved\": 3")
+
+        // 6. Rename and 1-to-N subfolder split preserve baseline credit in commit mode.
+        repo.git(["checkout", "--", "pkg/a/a.blood", "compiler/c.blood"])
+        std.sys.Fs.remove("${repo.root}/pkg/a/a_tests.blood")?
+        std.sys.Fs.remove("${repo.root}/pkg/a/helper_test.blood")?
+        std.sys.Fs.remove("${repo.root}/pkg/a/tests/helpers.blood")?
+        repo.git(["mv", "pkg/a/a.blood", "pkg/a/renamed.blood"])
+        repo.commit("renamed")
+        repo.git(["branch", "-f", "renamed_head"])
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--base", "base", "--head", "renamed_head",
+            "--root", repo.root.clone(),
+        ]) == 0u8
+
+        repo.write("pkg/a/renamed.blood", "namespace a\npub struct Buf { pub data: std.bytes.Bytes }\n")
+        repo.write("pkg/a/renamed/fns.blood", FixtureRepo.join_lines([
+            "namespace a",
+            "pub fn take(b: std.bytes.Bytes) -> u64 { 0 }",
+            "pub fn keep(b: std.bytes.Bytes) -> u64 { 1 }",
+        ]))
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--base", "renamed_head", "--root", repo.root.clone(),
+        ]) == 0u8
+
+        // 7. Malformed / unmatched declaration fails closed with exit 2 and a bounded diagnostic.
+        let long_tail: str = ""
+        for _ in 0u64..400u64 { long_tail.push("x") }
+        repo.write("std/s.blood", "namespace std.s\nbogus_decl ${long_tail}\n")
+        std.sys.Stdio.Capture.clear_stderr()
+        assert run_ci_ratchet_diff([
+            "--ratchet", "pub-bytes", "--scope", "std", "--base", "base", "--root", repo.root.clone(),
+        ]) == 2u8
+        let err_bad: str = std.sys.Stdio.Capture.stderr_text()?
+        assert err_bad.contains("std/s.blood: signature scan failed")
+        assert err_bad.len() < 400u64
     }
 }

@@ -1,7 +1,7 @@
 #!/bin/sh
 # tools/build-wevm-toolchain.sh OUT_DIR - build this fork as an installable toolchain.
 #
-# The v0.0.27 release, or $BLOOD_SEED (an unpacked release folder), builds this checkout's compiler.
+# The v0.0.28 release, or $BLOOD_SEED (an unpacked release folder), builds this checkout's compiler.
 # That compiler then seals this checkout's std. OUT_DIR gets the archive and SHA256SUMS.txt that
 # tools/install/install.sh takes, and the command that installs them is printed last.
 #
@@ -15,12 +15,12 @@ die() { printf 'build-wevm-toolchain: %s\n' "$*" >&2; exit 1; }
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
-version=0.0.27
+version=0.0.28
 
 case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) host=linux-x86_64 sum=cf8ed8424b7a6bf28425c3464ba9f4d4c005bd0a3c424a14df612ece0e28878a ;;
-    Linux-aarch64) host=linux-arm64 sum=ad4bcbe4fe12e65ca046b0d20f3ee0da6071c7149c9a466cf1626da9133971a8 ;;
-    Darwin-arm64) host=macos-arm64 sum=cc95dee3f8a31e936fe7514a99278d6b0498cbb72079a117b37cb08515e1ce2a ;;
+    Linux-x86_64) host=linux-x86_64 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+    Linux-aarch64) host=linux-arm64 sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
+    Darwin-arm64) host=macos-arm64 sum=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
     *) die "no $version release for $(uname -s) $(uname -m)" ;;
 esac
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
@@ -58,7 +58,7 @@ name=blood-$version-$host.tar.gz
 tar -czf "$out/$name" -C "$kit" .
 printf '%s  %s\n' "$(sha256 "$out/$name")" "$name" >"$out/SHA256SUMS.txt"
 
-# The installer keeps a v0.0.27 it already has from the same repository, so remove that one first.
+# The installer keeps a v0.0.28 it already has from the same repository, so remove that one first.
 cat <<EOF
 Install it in place of the $version release:
   rm -rf ~/.blood/toolchains/v$version
