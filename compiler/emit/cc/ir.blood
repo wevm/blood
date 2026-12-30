@@ -407,14 +407,29 @@ priv fn emit_attr_next_size_cut(
     emit_attr_earlier_cut(emit_attr_earlier_cut(hint, always), aln)
 }
 
+/// Whether the `define` at `at`, whose attributes span `from..to`, stays inlined under `-Oz`
+/// because its source marks it `@inline(always)`: a Blood function (`@blood$...`, never
+/// `@__blood_*` glue) with `alwaysinline` alone. The emitter writes `inlinehint` beside an
+/// `alwaysinline` it chose on its own. `std` marks functions for speed that a size build has no say
+/// in, so of those only the `std.crypto` kernels hold: their steps run 2 times slower as calls.
+priv fn emit_define_must_inline(ir: str, at: u64, from: u64, to: u64) -> bool {
+    let sym = emit_define_at(ir, at, from) + 1
+    let name = if sym < from && ir.byte(sym) == '"' { sym + 1 } else { sym }
+    if !std.text.matches_at(ir, name, "blood$$") { return false }
+    if std.text.matches_at(ir, name, "blood$$std.") && !std.text.matches_at(ir, name, "blood$$std.crypto.") { return false }
+    emit_attr_group_has_token(ir, from, to, EMIT_ALWAYSINLINE_TOK)
+        && !emit_attr_group_has_token(ir, from, to, EMIT_INLINEHINT_TOK)
+}
+
 /// Strip speed-only function-header attributes from module-level `define` lines (excluding
 /// headers carrying inline `optnone`) for `-Os`/`-Oz` compilation:
 /// - `inlinehint` on attribute groups `#0` and `#6` (guarded `+pclmul` twins), so LLVM's size-cost
 ///   model governs hinted inlining. (On `-Os`, LLVM treats `inlinehint` as raising the inlining
 ///   threshold above `optsize`; on `-Oz`, `minsize` already suppresses `inlinehint`.)
-/// - `alwaysinline` on attribute groups `#0` and `#6` under `.MinSize` (`-Oz`) only, so forced
-///   inlining (from `@inline(always)`, `InlineAttr.Auto`, `@__blood_sso_pack`, and `#0` glue)
-///   yields to `minsize`. `.OptSize` (`-Os`) keeps `define ... alwaysinline`, and both tiers keep
+/// - `alwaysinline` on attribute groups `#0` and `#6` under `.MinSize` (`-Oz`) only, so inlining the
+///   emitter chose for speed (`InlineAttr.Auto`, `@__blood_sso_pack`, and `#0` glue) yields to
+///   `minsize`. A source `@inline(always)` keeps it ([[emit_define_must_inline]]). `.OptSize`
+///   (`-Os`) keeps `define ... alwaysinline`, and both tiers keep
 ///   `noinline` and specialized target-feature groups such as `#3`/`#4` SIMD and crypto helpers.
 /// - `align 64` (loop fetch-line padding added by IR emission; Blood has no source-level function
 ///   `@align`) across all attribute groups, including `#3` and target-feature groups, leaving
@@ -438,7 +453,7 @@ priv fn emit_ir_strip_size_define_attrs(ir: str, tier: SizeTier) -> str {
                     || emit_attr_group_has_token(ir, span_s, span_e, "#6"))
             let inline_mode: SizeDefineStrip.Inline = if !is_size_group {
                 .Keep
-            } else if has_always {
+            } else if has_always && !emit_define_must_inline(ir, at, span_s, span_e) {
                 .HintAndAlways
             } else {
                 .HintOnly
@@ -481,15 +496,15 @@ priv fn emit_ir_strip_size_define_attrs(ir: str, tier: SizeTier) -> str {
 /// Recipe suffix folded into both libLLVM and Clang `CcIdentity.version` on `-Os`/`-Oz` builds so
 /// changes to [[emit_ir_with_size_attr]] invalidate cached size-tier objects on every backend
 /// without churning `-O0`..`-O3` keys.
-priv const EMIT_SIZE_RECIPE: str = "s6"
+priv const EMIT_SIZE_RECIPE: str = "s7"
 
 /// Return `ir` with `optsize` (for [[LIBLLVM_LEVEL_OS]]) or both `minsize` and `optsize` (for
 /// [[LIBLLVM_LEVEL_OZ]], matching Clang's C frontend) inserted into every module-level
 /// `attributes #0 = { ... }` and `attributes #6 = { ... }` group without `optnone`, skipping any
 /// attribute already present in that group, with call-site `alwaysinline`
 /// stripped from `call fastcc` instructions (preserving `@__blood_sso_pack` on `-Os`, stripping it
-/// on `-Oz`), with `inlinehint` stripped from `#0` and `#6` `define` headers (plus `alwaysinline`
-/// on `-Oz`), and with `align 64` stripped from `define` headers across all attribute groups when
+/// on `-Oz`), with `inlinehint` stripped from `#0` and `#6` `define` headers (plus, on `-Oz`, an
+/// `alwaysinline` no `@inline(always)` asked for), and with `align 64` stripped from `define` headers across all attribute groups when
 /// no inline `optnone` is present (leaving `-Os` `define ... alwaysinline`, target-feature groups
 /// such as `#3`/`#4`, `noinline`, `optnone`, `attributes #1`, non-64 alignments,
 /// parameter/return/data `align 64`, and non-size levels unchanged). Compiling `.ll` input with

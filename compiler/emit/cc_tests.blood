@@ -9006,7 +9006,7 @@ test "issue 4191: emit_ir_with_size_attr strips define align 64 and bumps size r
     let no_hit = "define void @plain(i64 %x) #0 {\n  ret void\n}\n"
     assert emit_ir_with_size_attr(no_hit, LIBLLVM_LEVEL_OZ) == no_hit
 
-    assert EMIT_SIZE_RECIPE == "s6"
+    assert EMIT_SIZE_RECIPE == "s7"
     for backend in [CcBackend.Clang, CcBackend.LibLlvm] {
         for flag in ["-Os", "-Oz"] {
             let cc = CcIdentity {
@@ -9029,7 +9029,7 @@ test "issue 4191: emit_ir_with_size_attr strips define align 64 and bumps size r
 }
 
 /// Under `-Oz` only, `emit_ir_with_size_attr` strips `alwaysinline` from `#0` and `#6` `define`
-/// headers (including `available_externally`, `linkonce_odr` `comdat`, and `weak_odr` glue) and
+/// headers no `@inline(always)` outside `std` (or in `std.crypto`) asked for (including `available_externally`, `linkonce_odr` `comdat`, and `weak_odr` glue) and
 /// from `@__blood_sso_pack` call sites, while preserving `#3`/`#4`/`#17` target-feature helpers,
 /// `optnone`, `noinline`, quoted/parenthesized/substring decoys, comments, `-Os`, and non-size
 /// levels; `clang -S` inlines the helper at `-Os` and keeps it out of line at `-Oz`.
@@ -9056,6 +9056,11 @@ test "emit_ir_with_size_attr strips #0/#6 define alwaysinline only under -Oz" {
     ir.push("define hidden fastcc void @h17() alwaysinline #17 {\n  ret void\n}\n")
     ir.push("define void @optn() alwaysinline optnone #0 {\n  ret void\n}\n")
     ir.push("define void @noi() cold noinline #0 {\n  ret void\n}\n")
+    // A source `@inline(always)` has `alwaysinline` alone; the emitter's own choice adds `inlinehint`.
+    for name in ["blood$$app.hot$$0", "\"blood$$app.hot<u8>$$0\"", "blood$$std.crypto.cc_qr$$0", "blood$$std.Vec.push$$0", "blood$$stdx.hot$$0"] {
+        ir.push("define internal fastcc i64 @$name(i64 %x) alwaysinline #0 {\n  ret i64 %x\n}\n")
+    }
+    ir.push("define internal fastcc i64 @blood$$app.auto$$0(i64 %x) alwaysinline inlinehint #0 {\n  ret i64 %x\n}\n")
     let decoy = "define void @\"alwaysinline\"() \"k\"=\"alwaysinline\" foo(alwaysinline) "
     ir.push("${decoy}my_alwaysinline alwaysinline2 #0 {\n  ret void\n}\n")
     ir.push("attributes #0 = { nounwind }\n")
@@ -9092,6 +9097,11 @@ test "emit_ir_with_size_attr strips #0/#6 define alwaysinline only under -Oz" {
     assert oz.contains("  call fastcc void @__blood_sso_pack(ptr %p) ; ) alwaysinline\n")
     assert oz.contains("  call fastcc void @__blood_sso_pack(ptr %p); keep\n")
     assert oz.contains("  call fastcc void @\"a;b\"()\n")
+    for name in ["blood$$app.hot$$0", "\"blood$$app.hot<u8>$$0\"", "blood$$std.crypto.cc_qr$$0", "blood$$stdx.hot$$0"] {
+        assert oz.contains("define internal fastcc i64 @$name(i64 %x) alwaysinline #0 {\n")
+    }
+    assert oz.contains("define internal fastcc i64 @blood$$std.Vec.push$$0(i64 %x) #0 {\n")
+    assert oz.contains("define internal fastcc i64 @blood$$app.auto$$0(i64 %x) #0 {\n")
     assert oz.contains("define internal fastcc void @twin() #6 {\n")
     assert oz.contains("define void @dup() #0 {\n")
     assert oz.contains("define void @tab()\t#0 {\n")
