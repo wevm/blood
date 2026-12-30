@@ -1,5 +1,5 @@
 #!/bin/sh
-# tools/build-zembed-toolchain.sh OUT_DIR - build this fork as an installable toolchain.
+# tools/build-wevm-toolchain.sh OUT_DIR - build this fork as an installable toolchain.
 #
 # The v0.0.26 release, or $BLOOD_SEED (an unpacked release folder), builds this checkout's compiler.
 # That compiler then seals this checkout's std. OUT_DIR gets the archive and SHA256SUMS.txt that
@@ -9,9 +9,9 @@
 # `share/` and `blood-dev` come from the seed, since the fork changes neither.
 set -eu
 umask 022
-die() { printf 'build-zembed-toolchain: %s\n' "$*" >&2; exit 1; }
+die() { printf 'build-wevm-toolchain: %s\n' "$*" >&2; exit 1; }
 
-[ $# -eq 1 ] || die "usage: tools/build-zembed-toolchain.sh OUT_DIR"
+[ $# -eq 1 ] || die "usage: tools/build-wevm-toolchain.sh OUT_DIR"
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
@@ -25,7 +25,7 @@ case "$(uname -s)-$(uname -m)" in
 esac
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
-work=$(mktemp -d "${TMPDIR:-/tmp}/blood-zembed.XXXXXX")
+work=$(mktemp -d "${TMPDIR:-/tmp}/blood-wevm.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 trap 'exit 130' INT TERM
 
