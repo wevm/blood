@@ -596,6 +596,20 @@ test "std.os.env returns NotFound on non-UTF-8 values while env_bytes round-trip
     }
 }
 
+test "std.os.exit_now ends the process at once with its status" {
+    if std.os.target() is .Windows | .Wasm || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc, OsRawEnvChild, std.sys.SystemProcess } {
+        let pid: i32 = OsRawEnvChild.fork()
+        assert pid >= 0i32
+        if pid == 0i32 {
+            std.os.exit_now(7u8)
+            // Reached only when `exit_now` returns.
+            std.os.exit(1u8)
+        }
+        assert wait_os_child(pid)? == 7i32 << 8i32
+    }
+}
+
 test "std.os.env and std.os.env_bytes read through std.sys.Env without Libc" {
     let fixed: std.sys.EnvMap = std.sys.EnvMap.from_in(.Exact, [
         ("OS_ENV_TEST_KEY", "hello"),
