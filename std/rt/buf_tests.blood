@@ -1229,6 +1229,33 @@ test "pool_env_limit_fd scans Linux environ files across chunk boundaries and NU
     }
 }
 
+test "pool_env_limit_fd finds BLOOD_THREADS at every offset after a skipped entry" {
+    if std.os.target_os() != 0u8 || std.perf.steps() != 0u64 { return }
+    provide { std.os.Libc } {
+        let dir: str = std.os.temp_dir("/tmp", "blood-pool-env-offset")?
+        defer { let _ = (try std.os.remove_all(dir)).ok() }
+        // 0x01 and 0x80 are the bytes a word-wide NUL test gets wrong first.
+        let fills: [u8; 3] = [0x01u8, 0x80u8, 120u8]
+        for fill in fills {
+            for pad in 0..24u64 {
+                let bytes: Vec<u8> = Vec.new()
+                bytes.push_str("PAD=")
+                for _i in 0..pad { bytes.push(fill) }
+                bytes.push(0u8)
+                bytes.push_str("BLOOD_THREADS=7")
+                bytes.push(0u8)
+                bytes.push_str("BLOOD_THREADS=9")
+                bytes.push(0u8)
+                let path: str = pool_env_write_file(dir, "offset.env", bytes)?
+                let fd: std.os.Fd = std.os.open(path, std.os.O_RDONLY, 0u32)?
+                let raw: i32 = fd.borrow().raw_fd()
+                defer std.os.close_quiet(move fd)
+                assert pool_env_limit_fd(raw) == 7u64
+            }
+        }
+    }
+}
+
 test "pool_env_run_linux and pool_env_run_darwin release their fd and buffer on a normal call" {
     if std.os.target_os() >= 2u8 || std.perf.steps() != 0u64 { return }
     if std.os.target_os() == 0u8 {
