@@ -1,0 +1,82 @@
+name: wevm compiler release
+
+# Publishes each tested commit of dev-wevm as a compiler that wevm repositories download. The hourly
+# sync tests a commit before it pushes. Every build has the version of the Blood release under it, so
+# the tag names the commit, and a published release never changes.
+on:
+  push:
+    branches: [dev-wevm]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wevm-release-${{ github.sha }}
+
+jobs:
+  build:
+    if: github.repository == 'wevm/blood'
+    name: Build (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - { host: linux-x86_64, runner: ubuntu-24.04, clang: clang-23 }
+          - { host: linux-arm64, runner: ubuntu-24.04-arm, clang: clang-23 }
+          - { host: macos-arm64, runner: macos-15, clang: clang }
+    env:
+      BLOOD_CC: ${{ matrix.clang }}
+      BLOOD_JOBS: 2
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/install-clang-23
+        if: runner.os == 'Linux'
+        with:
+          packages: clang-23 lld-23
+      - name: Build
+        run: sh tools/build-wevm-toolchain.sh "$RUNNER_TEMP/dist"
+      - name: Build and run a program outside the checkout
+        run: |
+          mkdir "$RUNNER_TEMP/kit" && cd "$RUNNER_TEMP/kit"
+          tar -xzf "$RUNNER_TEMP"/dist/blood-*.tar.gz
+          ./blood --version | grep -F 'wevm/blood'
+          ./blood new hello && cd hello
+          ../blood check && ../blood test && ../blood build hello.main -o hello
+          test "$(./hello)" = 'hello from hello'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: blood-${{ matrix.host }}
+          path: ${{ runner.temp }}/dist/*.tar.gz
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 3
+
+  publish:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_REPO: ${{ github.repository }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          merge-multiple: true
+          path: dist
+      # The draft gets every file before it becomes visible.
+      - name: Publish the release
+        working-directory: dist
+        run: |
+          tag="dev-wevm-${GITHUB_SHA::12}"
+          test "$(ls blood-*.tar.gz | wc -l)" -eq 3
+          sha256sum blood-*.tar.gz > SHA256SUMS.txt
+          gh release create "$tag" --draft --target "$GITHUB_SHA" --title "$tag" \
+            --notes "The compiler and standard library of wevm/blood at $GITHUB_SHA." blood-*.tar.gz SHA256SUMS.txt
+          gh release edit "$tag" --draft=false --latest
