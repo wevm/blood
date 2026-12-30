@@ -1906,6 +1906,43 @@ test "drive build: wasm32-unknown-unknown and wasm32-wasip1 cdylibs compile Pool
     }
 }
 
+test "drive build: a wasm32 mutex links no scheduler, counts, and traps when its holder locks it again" {
+    provide { std.os.Libc, std.sys.SystemFs, std.sys.SystemProcess } {
+        if blood.drive_core.host_target().is_windows() || !bp_have_wasm_ld() { std.test.skip("requires non-Windows host and wasm-ld"); return }
+        let dir = build_scratch()?
+        defer { std.os.remove_all(dir) ?? () }
+        let (std_lib, std_id, std_mounted) = drive_stage_std(dir)?
+        hot_build_write("$dir/workspace.blood", if std_mounted { "Workspace { members: [\".\"] }\n" } else { "Workspace { members: [\".\", \"std\"] }\n" })?
+        hot_build_write("$dir/package.blood", "Package {\n    name: \"lk\"\n    entry: \"lk.bump\"\n    ffi: Ffi { symbols: [\"bump\", \"again\"] }\n}\n")?
+        hot_build_write("$dir/main.blood", """
+namespace lk;
+@export("bump") pub fn bump(n: u64) -> u64 {
+    let m = std.sync.Mutex.new<u64>(n)
+    for i in 0u64..n { m.with(|mut v: u64| { v = v + i }) }
+    m.into_inner()
+}
+@export("again") pub fn again(n: u64) -> u64 {
+    let m = std.sync.Mutex.new<u64>(n)
+    let r = m.with(|mut v: u64| -> u64 { if n > 2u64 { m.with(|mut w: u64| -> u64 { w }) } else { v } })
+    r + m.into_inner()
+}
+""")?
+        let out = "$dir/lk.wasm"
+        let cmd = Command.Build { entry: "lk", out: out.clone(), target: "wasm32-unknown-unknown", kind: blood.drive_core.LinkKind.CDylib }
+        let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
+        if rep.code != 0u8 { std.os.eprint(rep.text)? }
+        assert rep.code == 0u8
+        // The parking path and the scheduler behind it were 79 KB of this module; the rest is 5 KB.
+        let wasm_bytes = std.sys.Fs.read(out)?
+        assert bp_wasm_magic(wasm_bytes.view_of()) && wasm_bytes.len() < 20_000u64
+        if bt_js_runtime() is Option.Some(js) {
+            let script = "const fs = require('node:fs'); const mod = new WebAssembly.Module(fs.readFileSync(process.argv.at(-1))); const load = () => { const e = new WebAssembly.Instance(mod, {}).exports; e.__wasm_call_ctors?.(); return e; }; if (load().bump(100n) !== 5050n) process.exit(2); if (load().again(1n) !== 2n) process.exit(3); try { load().again(5n); } catch (x) { process.exit(x instanceof WebAssembly.RuntimeError ? 0 : 5); } process.exit(4);"
+            let ran = std.sys.Process.run_status(std.sys.argv_command([js, "-e", script, out]))?
+            assert blood.drive_core.exit_code(ran.status) == 0u32
+        } else { bt_skip_no_js(dir) }
+    }
+}
+
 priv fn bt_assert_wasm_target_guard(dir: str, mut std_lib: QueryStd, std_id: blood.emit.BinaryIdentity, triple: str, out_path: str, dev: bool) needs { std.os.Libc, std.sys.Fs, std.sys.Process, std.r#test.Asserts } fails { blood.drive_core.IoFailed, blood.drive_core.BackingRefused, std.sys.IoError, std.os.Errno } {
     let cmd = Command.Build { entry: "tg", out: out_path.clone(), target: triple.clone(), kind: blood.drive_core.LinkKind.CDylib, dev }
     let rep = tgt_run_with_std(tgt_inv("$dir/db", cmd), dir, mut std_lib, std_id)?
