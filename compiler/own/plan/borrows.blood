@@ -125,7 +125,8 @@ priv fn plan_staged_borrow_shape(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_i
 /// (`env.sig_view(r).node`, `Column.get_view`) that lowering stages in a scratch slot
 /// (`lower_stage_declarations`): the slot holds only the pointer (`TempStorage.Bits`), so the
 /// read borrows the viewed storage in place like a slot read, never a copy of it. The view is
-/// one `lent` admits (`plan_lent_views`), and every `Deref` on the way crosses a shared view.
+/// one `lent` admits (`plan_lent_views`, `plan_mark_lent_slices`), and every `Deref` on the way
+/// crosses a shared view.
 priv fn plan_staged_shared_view_deref(g: blood.cfg.Cfg, env: blood.cfg.WriteEnv, op_idx: u64, pid: blood.cfg.PlaceId, lent: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
     if op_idx >= env.ops.len() || !(env.ops[op_idx].slot is Option.Some) { return false }
     let place = g.place_view(pid)
