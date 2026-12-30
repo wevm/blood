@@ -764,6 +764,35 @@ test "own plan gate: a view call's argument its from leaves out, written while t
     assert gate_loans_closed(local)
 }
 
+/// A holder of a `view str`, and a call that could store its text argument in one but doesn't.
+priv const PT_KEEP: str = "struct Keep { v: view str, n: u64 }\nfn touch(mut h: Keep, s: str) { h.n = s.len }\n"
+
+test "own plan gate: a field read through a view of a local or a mut parameter borrows in place, as one of a read parameter does" {
+    let make = "let x = Sig { node: Node.Struct { fields: \"f\" }, items: \"i\" }"
+    let defs = "${PT_VIEW_DEFS}${PT_KEEP}fn bump(mut x: Sig) { x.items = \"next\" }\n"
+    for body in [
+        "fn t(mut x: Sig) -> u64 { let kept = get_view(x).items; kept.len }",
+        "fn t() -> u64 { $make; let kept = get_view(x).items; kept.len }",
+        // The write or the move after the last read of the field ends the borrow.
+        "fn t(mut x: Sig) -> u64 { let kept = get_view(x).items; let n = kept.len; bump(mut x); n }",
+        "fn t() -> u64 { $make; let kept = get_view(x).items; let n = kept.len; let y = move x; n + y.items.len }",
+        "fn t(mut x: Sig) -> u64 { match get_view(x).node { Node.Struct { fields } => fields.len, _ => 0u64 } }",
+        "fn t(mut x: Sig, n: u64) -> u64 { let acc = 0u64; for i: u64 in 0..n { let kept = get_view(x).items; acc = acc + kept.len + i; bump(mut x) }; acc }",
+    ] {
+        let (diag, run) = pt_gate_diag("$defs$body", ".t")?
+        assert diag == "ok"
+        let .Some(ran) = run else { return }
+        assert pt_counted_deref_copies(ran) == 0 && pt_deref_reads(ran) > 0
+        assert gate_loans_closed(ran)
+    }
+    // The verifier reads `touch` as able to keep `kept` in `h`, past the write of `x`: it copies.
+    let (diag, run) = pt_gate_diag("${defs}fn t(mut x: Sig, mut h: Keep) -> u64 { let kept = get_view(x).items; touch(mut h, kept); x.items = \"next\"; h.v.len }", ".t")?
+    assert diag == "ok"
+    let .Some(held) = run else { return }
+    assert pt_counted_deref_copies(held) == 1
+    assert gate_loans_closed(held)
+}
+
 /// Sources whose view call may hand its result loans the checker never sees, so the read
 /// through it keeps its copy: a fallible call (lowered to a payload read), a `move` argument
 /// holding a view of a later-written `o`, a `move` parameter taken while the read lives, a view

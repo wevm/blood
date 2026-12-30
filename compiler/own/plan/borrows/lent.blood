@@ -229,8 +229,8 @@ priv fn plan_slot_loan_clean(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, p: blood
     true
 }
 
-/// Whether a non-standing `view` argument `u` to a slice-returning call `def_oi` (such as a `mut`
-/// parameter `mut s` / `mut memo` or a `let m` local passed to `Map.values_view`) contributes only
+/// Whether a non-standing `view` argument `u` to a slice- or view-returning call `def_oi` (such as a
+/// `mut` parameter `mut s` / `mut memo` or a `let m` local passed to `Map.values_view`) contributes only
 /// the direct loan on `u.place` that `check` already enforces, with no hidden `sloans` entries.
 priv fn plan_slice_site_seen(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, binder: blood.Binder, u: blood.cfg.UseSite, bt: Vec<bool>, mut memo: compiler.AbiMemo) -> bool {
     if !(binder is blood.Binder.View) || u.how is blood.cfg.Use.Mut || u.how is blood.cfg.Use.Move { return false }
@@ -447,17 +447,20 @@ priv fn plan_slice_site_lends(ctx: SliceLendCtx, def_oi: blood.cfg.OpId, conv: b
     plan_slice_site_fallback(ctx, def_oi, conv, u, mut memo, mut cache)
 }
 
-/// Marks computed read-only slice temps (`[T]`, e.g. `m.values_view()`, `v.slice(lo, hi)`) in
-/// `lent` whose defining call or `BufSlice` contributes only loans the source checker sees.
-/// `bt`, `has_rt_bind`, and `esc_t` are computed lazily so functions with no non-standing slice
-/// call do no extra work.
+/// Marks computed read-only slice temps (`[T]`, e.g. `m.values_view()`, `v.slice(lo, hi)`) and
+/// the thin shared views `plan_lent_views` left out because their call lends from a `mut` parameter
+/// or a local (`count(t.row(i).items)`), in `lent`, whose defining call or `BufSlice` contributes
+/// only loans the source checker sees. `bt`, `has_rt_bind`, and `esc_t` are computed lazily so
+/// functions with no non-standing slice or view call do no extra work.
 priv fn plan_mark_lent_slices(env: blood.cfg.WriteEnv, g: blood.cfg.Cfg, domains: BodyDomains, flow: FlowResult, p: blood.cfg.Plan, drops: Vec<blood.cfg.Drop>, defs: Vec<Option<blood.cfg.OpId>>, mut memo: compiler.AbiMemo, mut lent: Vec<bool>) {
     let ctx = SliceLendCtx { env, g, domains, flow, p, drops, defs }
     let cache = SliceLendCache {}
     let esc_ready = false
     let esc_t = std.Worklist.new()
     for ti in 0..lent.len() {
-        if lent[ti] || ti >= defs.len() || !plan_is_slice(env, g.temps.rows[ti]) { continue }
+        if lent[ti] || ti >= defs.len() { continue }
+        let ty = g.temps.rows[ti]
+        if !plan_is_slice(env, ty) && !plan_is_thin_shared_view(env, ty) { continue }
         let def_oi = defs[ti] ?? continue
         cache.non_standing = false
         let ok = match g.op_view(def_oi) {
