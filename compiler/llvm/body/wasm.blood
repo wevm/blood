@@ -23,6 +23,16 @@ priv fn intern_compact_wasm_trap(mut t: TrapSiteTable, owner: str, expr: Option<
     (wasm_compact_fn_id(owner), site_expr_word(expr))
 }
 
+/// As [[intern_compact_wasm_trap]] for the handler that traps only when an index wrapped.
+priv fn intern_wasm_underflow_trap(mut t: TrapSiteTable, owner: str, expr: Option<u32>) -> (u32, i32) {
+    t.trap_interns = t.trap_interns + 1u64
+    let sym = "@__blood_trap_underflow_if_id"
+    if !trap_has_site_key(mut t, sym) {
+        trap_push_site(mut t, decl_row(sym, "declare hidden void $sym(i64, i64, i32, i32) cold noinline nounwind"))
+    }
+    (wasm_compact_fn_id(owner), site_expr_word(expr))
+}
+
 priv fn wasm_export_ty_needs_host_buf(m: BirModule, ty: u32) -> bool {
     if ty.to_u64() >= m.types.len() { return false }
     match m.types[ty.to_u64()] {

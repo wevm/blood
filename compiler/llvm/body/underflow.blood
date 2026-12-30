@@ -1,0 +1,142 @@
+/// One guard for `a[i - k]`. An unsigned `i - k` that underflows wraps to at least `2^64 - k`,
+/// and a container of sized elements holds at most `i64::MAX` of them. So the bounds check fails
+/// for every underflow, and only its cold edge has to ask which of the two traps is due. A check
+/// between the two asks the same on its own cold edge, so the first trap is still the one raised.
+namespace compiler;
+
+/// The underflow check of subtraction `sub` that the bounds check on `index` still owes:
+/// `lhs < k`, reported at `at`.
+pub struct OwedUnderflow { sub: u32, index: u32, lhs: str, k: u64, at: Option<InstPosition>, debug: DebugInfo }
+
+/// Instructions searched after a subtraction. An index is used within a few of them.
+const OWED_UNDERFLOW_WINDOW: u64 = 16
+/// Far below the `2^63` where `2^64 - k` could be a valid index.
+const OWED_UNDERFLOW_MAX_K: u64 = 0x7FFF_FFFF
+
+priv fn reg_is_scalar(f: BirFunction, m: BirModule, reg: u32) -> bool {
+    m.types[f.reg_types[reg.to_u64()].to_u64()] is BirTypeNode.Scalar { .. }
+}
+
+/// The register that `op`, a scalar load or store, checks against a length before anything else.
+/// The scalar makes the element sized. `IndexMax` is left out: its proof assumed no underflow.
+priv fn first_checked_index(f: BirFunction, m: BirModule, op: BirOp) -> Option<u32> {
+    match op {
+        BirOp.LoadPlace { dst: value, place } | BirOp.StorePlace { place, src: value } => {
+            if f.slots[place.root.to_u64()].guarded || !reg_is_scalar(f, m, value) { return .None }
+            for p in place.projections {
+                match p {
+                    BirProj.Field { .. } | BirProj.Deref { .. } => ()
+                    BirProj.Index { index, bounds: Bounds.Checked, .. } => return .Some(index)
+                    _ => return .None
+                }
+            }
+            .None
+        }
+        BirOp.BufGet { dst: value, source: BirBufRead.Place { place }, index, bounds: Bounds.Checked, take: false }
+        | BirOp.BufSet { place, index, elem: value, bounds: Bounds.Checked, .. } => {
+            if reg_is_scalar(f, m, value) && place_step_pure(place, f.slots) { .Some(index) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether `op` can run between the subtraction and the bounds check that reports it. It writes
+/// only registers and scalar locals, which die with the trapping frame, and reads only memory it
+/// checks itself. If it traps, its cold edge calls [[settle_owed_underflow]] first.
+priv fn can_run_between(run: FnEmit, m: BirModule, op: BirOp, own: Option<OwnershipOp>) -> bool {
+    let f = run.ctx.f
+    match op {
+        BirOp.Const { .. } | BirOp.Cast { .. } => true
+        BirOp.LoadConstDef { dst, .. } | BirOp.Copy { dst, .. } | BirOp.ExtractField { dst, .. } => reg_is_scalar(f, m, dst)
+        BirOp.Unary { op: uo, .. } => is_pure_scalar_unary(uo) && !(uo is BirUnaryOp.IntNegNoWrap)
+        BirOp.Binary { op: BirBinOp.IntAddChecked | BirBinOp.IntSubChecked | BirBinOp.IntMulChecked, dst, .. } =>
+            reg_is_scalar(f, m, dst) && !is_nowrap_add(run.flow.nowrap_adds, dst)
+        BirOp.Binary { op: bo, .. } => is_pure_scalar_binary(bo) && !(bo is BirBinOp.ShlInRange | BirBinOp.ShrInRange)
+        // A borrow, as `v[i]` makes of a `Vec` first, only reads. It retains nothing.
+        BirOp.LoadPlace { place, .. } if own is .Some(.Read) => place_step_pure(place, f.slots)
+        BirOp.LoadPlace { dst, place } => {
+            if !reg_is_scalar(f, m, dst) || f.slots[place.root.to_u64()].guarded || def_elided(run.state, dst) { return false }
+            if first_checked_index(f, m, op) is .Some {
+                for p in place.projections { if !(p is BirProj.Field { .. } | BirProj.Index { bounds: Bounds.Checked, .. }) { return false } }
+                return true
+            }
+            place_step_pure(place, f.slots)
+        }
+        BirOp.StorePlace { place, src } => {
+            let slot = f.slots[place.root.to_u64()]
+            place.projections.len() == 0 && !slot.guarded && reg_is_scalar(f, m, src)
+                && slot.kind is BirSlotKind.Local | BirSlotKind.Temp
+        }
+        _ => false
+    }
+}
+
+/// `op` without LLVM's no-wrap promise. Its proof may have used that the owed subtraction did not
+/// underflow, and a broken promise is poison, which no check in between may branch on.
+pub fn unpromised(op: BirBinOp) -> Option<BirBinOp> {
+    match op {
+        BirBinOp.IntAddNoWrap => .Some(BirBinOp.IntAddWrap)
+        BirBinOp.IntSubNoWrap => .Some(BirBinOp.IntSubWrap)
+        BirBinOp.IntMulNoWrap => .Some(BirBinOp.IntMulWrap)
+        _ => .None
+    }
+}
+
+/// The bounds check that can also report the underflow of the checked `u64` subtraction at
+/// instruction `j` of block `b` (`at` in `run.ops`), or `None` when it needs its own guard.
+pub fn owed_underflow_at(run: FnEmit, m: BirModule, b: u64, j: u64, at: u64) -> Option<OwedUnderflow> {
+    let BirOp.Binary { dst, operand_ty, op: BirBinOp.IntSubChecked, lhs, rhs } = run.ops[at] else { return .None }
+    let f = run.ctx.f
+    if !(run.state.bounds is BoundsPolicy.Checked) || !(run.state.steps is StepCount.Off) { return .None }
+    if !(m.types[operand_ty.to_u64()] is BirTypeNode.Scalar { scalar: BirScalar.U64 }) { return .None }
+    let .Some(k) = reg_uint_const(run.state, rhs) else { return .None }
+    if k == 0 || k > OWED_UNDERFLOW_MAX_K { return .None }
+    // The registers and the local that hold the difference.
+    let regs: Vec<u32> = [dst]
+    let slot: Option<u32> = .None
+    let owns = run.ctx.ownership.blocks[b].insts
+    for i in j + 1..std.num.min(owns.len(), j + 1 + OWED_UNDERFLOW_WINDOW) {
+        let flat = at + (i - j)
+        let op = run.ops[flat]
+        for plan in run.flow.buf_pushes { if plan.reserve_inst == flat { return .None } }
+        if first_checked_index(f, m, op) is .Some(index) && regs.contains(index) {
+            if op is BirOp.LoadPlace { dst: loaded, .. } && def_elided(run.state, loaded) { return .None }
+            return .Some(OwedUnderflow { sub: dst, index, lhs: reg_ssa(run.state, lhs), k, at: run.state.at, debug: run.state.debug })
+        }
+        if !can_run_between(run, m, op, f.blocks[b].insts[i].ownership) || owns[i].dead_uses.len() != 0 { return .None }
+        match op {
+            BirOp.StorePlace { place, src } => {
+                if regs.contains(src) { slot = .Some(place.root) } else if slot == .Some(place.root) { slot = .None }
+            }
+            BirOp.LoadPlace { dst: loaded, place } => {
+                if place.projections.len() == 0 && slot == .Some(place.root) { regs.push(loaded) }
+            }
+            BirOp.Copy { dst: copied, src } => { if regs.contains(src) { regs.push(copied) } }
+            _ => ()
+        }
+    }
+    .None
+}
+
+/// On the cold edge of a check, raise the underflow owed before it, if any, at the subtraction.
+/// `idx` is the index of a bounds check, which ends the debt when it is the one planned to.
+pub fn settle_owed_underflow(mut out: str, mut fe: FnEmitter, idx: str) {
+    let .Some(owed) = std.mem.replace(mut fe.owed_underflow, Option<OwedUnderflow>.None) else { return }
+    let (at, debug) = (fe.at, fe.debug)
+    fe.at = owed.at
+    fe.debug = owed.debug
+    if fe_compacts_wasm_traps(fe) {
+        // A call that takes the difference keeps `lhs` out of a Wasm local on the hot path.
+        let origin: Option<u32> = match fe.at { .Some(value) => value.origin, .None => .None }
+        let (fn_id, expr_word) = intern_wasm_underflow_trap(mut fe.traps, fe_blame_sym(fe), origin)
+        inst_push(mut out, fe, "  call void @__blood_trap_underflow_if_id(i64 ${reg_ssa(fe, owed.sub)}, i64 -${owed.k}, i32 $fn_id, i32 $expr_word) cold")
+    } else {
+        let n = fresh_tmp(mut fe)
+        emit_ir2(mut out, fe, "  %uf_~n = icmp ult i64 ~0, ~1\n  br i1 %uf_~n, label %uf_trap_~n, label %uf_next_~n\nuf_trap_~:", n, owed.lhs, ir_id("", owed.k))
+        inst_trap(mut out, mut fe, "integer_overflow")
+        emit_ir0(mut out, fe, "uf_next_~:", n)
+    }
+    fe.at = at
+    fe.debug = debug
+    if reg_ssa(fe, owed.index) != idx { fe.owed_underflow = .Some(owed) }
+}

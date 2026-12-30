@@ -686,6 +686,9 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
                         run.ops[next] is BirOp.LoadPlace { dst, .. }
                             && def_elided(run.state, dst)
                     ) {
+                        if run.state.owed_underflow is Option.None && run.ops[next] is BirOp.Binary { op: BirBinOp.IntSubChecked, .. } {
+                            run.state.owed_underflow = owed_underflow_at(run, m, b, j, next)
+                        }
                         push_walk_op(mut e, mut run, m, next)?
                     }
                     Option.Some(value) => if !elided_read(run.state, value) {
@@ -703,6 +706,7 @@ pub fn emit_function_blocks(mut e: Emit, mut run: FnEmit, m: BirModule) fails { 
             }
             next = next + 1
         } else { false }
+        if run.state.owed_underflow is Option.Some { fail BodyGap { reason: "unreported index underflow at end of block" } }
         if tail_jumped {
             run.state.at = Option<InstPosition>.None
             continue
@@ -845,6 +849,10 @@ pub fn push_walk_op(mut e: Emit, mut run: FnEmit, m: BirModule, at: u64) fails {
         BirOp.BufPush { .. } if is_nofull_push(run.flow.nofull_pushes, at) => push_core_op(mut e, mut run.state, run.ctx, run.scan, m, run.ops[at], true)?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddChecked, lhs, rhs } if is_nowrap_add(run.flow.nowrap_adds, dst) =>
             push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntAddNoWrap, lhs, rhs })?
+        BirOp.Binary { dst, operand_ty, op: BirBinOp.IntSubChecked, lhs, rhs } if run.state.owed_underflow is .Some(owed) && owed.sub == dst =>
+            push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: BirBinOp.IntSubWrap, lhs, rhs })?
+        BirOp.Binary { dst, operand_ty, op, lhs, rhs } if run.state.owed_underflow is .Some && unpromised(op) is .Some =>
+            push_scalar_op(mut e, mut run.state, run.ctx, m, BirOp.Binary { dst, operand_ty, op: unpromised(op) ?? op, lhs, rhs })?
         BirOp.Binary { dst, operand_ty, op: BirBinOp.IntMulHigh | BirBinOp.IntMulWrap, lhs, rhs } if run.flow.wide_muls.len() > 0 => {
             if wide_mul_role(run.flow.wide_muls, at) is .Some(role) {
                 let sc = body_scalar(m, operand_ty)

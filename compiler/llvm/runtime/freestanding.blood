@@ -665,6 +665,12 @@ priv fn push_freestanding_traps_and_fail(mut out: str, link: str, trap_opts: RtT
         out.push("define ${link}void @__blood_trap_${names[i]}(ptr %site) cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap(i32 $code, ptr %site) #1\n  unreachable\n}\n")
         out.push("define ${link}void @__blood_trap_${names[i]}_id(i32 %fn_id, i32 %expr_id) cold noreturn noinline #0 {\nentry:\n  call void @__blood_wasm_record_trap_id(i32 $code, i32 %fn_id, i32 %expr_id) #1\n  unreachable\n}\n")
     }
+    // `%idx` is `i - k` and `%min` is `-k`, so only a difference that wrapped reaches `%min`.
+    push_ir_fn(mut out, "define ${link}void @__blood_trap_underflow_if_id(i64 %idx, i64 %min, i32 %fn_id, i32 %expr_id) cold noinline #0", [
+        ("entry", ["%wrapped = icmp uge i64 %idx, %min", "br i1 %wrapped, label %trap, label %done"]),
+        ("trap", ["call void @__blood_wasm_record_trap_id(i32 $ovf_d, i32 %fn_id, i32 %expr_id) #1", "unreachable"]),
+        ("done", ["ret void"]),
+    ])
     push_ir_fn(mut out, "define ${link}void @__blood_trap_overflow_among(ptr %sites, i32 %n) cold noreturn noinline #0", [
         ("entry", ["%has = icmp ne ptr %sites, null", "%pos = icmp sgt i32 %n, 0", "%ok = and i1 %has, %pos", "br i1 %ok, label %from_s0, label %fallback"]),
         ("from_s0", ["%s0 = load ptr, ptr %sites, align 4", "call void @__blood_wasm_record_trap(i32 $ovf_d, ptr %s0) #1", "unreachable"]),

@@ -1,0 +1,197 @@
+/// `a[i - k]` with one guard: which subtractions leave their underflow check to the bounds check,
+/// and that each input still raises the trap it raised with two guards.
+namespace compiler;
+
+priv fn uf_place(slot: u32, projections: Vec<BirProj>) -> BirPlace { BirPlace { root: slot, projections: projections.clone() } }
+
+priv fn uf_read(dst: u32, index: u32, elem_ty: u32, bounds: Bounds) -> BirOp {
+    BirOp.LoadPlace { dst, place: uf_place(0, [BirProj.Index { index, elem_ty, bounds }]) }
+}
+
+/// A read of element 1 of the array that `index` picks out of a slice of arrays.
+priv fn uf_nested(dst: u32, index: u32, inner: Bounds) -> BirOp {
+    let at: Vec<BirProj> = [BirProj.Index { index, elem_ty: 3, bounds: .Checked }, BirProj.Index { index: 1, elem_ty: 1, bounds: inner }]
+    BirOp.LoadPlace { dst, place: uf_place(0, at) }
+}
+
+priv fn uf_sub(dst: u32, lhs: u32, rhs: u32) -> BirOp {
+    BirOp.Binary { dst, operand_ty: 1, op: BirBinOp.IntSubChecked, lhs, rhs }
+}
+
+priv fn uf_then(ops: Vec<BirOp>, more: Vec<BirOp>) -> Vec<BirOp> {
+    let all = ops.clone()
+    all.append_cloned(more)
+    all
+}
+
+/// The unit IR of `fn(st: [elem], sp: u64, [mut] top: u64) -> u64` over `ops`, which define `reg_types`
+/// registers and return `ret`. Slot 1 is `sp` and slot 2 is `top`.
+priv fn uf_ir(ops: Vec<BirOp>, ret: u32, elem_ty: u32 = 1, top: BirSlotKind = .Local, target: str = "x86_64-unknown-linux-gnu", st: u32 = 2) -> str fails { Malformed, BodyGap } {
+    let m = unit_empty_module()
+    m.refs = [tcallee(0x7F01)]
+    m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Slice { elem: elem_ty }, BirTypeNode.Array { elem: 1, len: 4 }, ty_buf(1)]
+    m.names = [BirName { def: 0, name: "demo.top" }]
+    let params: Vec<BirParam> = [
+        BirParam { name: "st", slot: 0, ty: st, convention: ParamConvention.Read }
+        BirParam { name: "sp", slot: 1, ty: 1, convention: ParamConvention.Read }
+    ]
+    if top is .ParamInout { params.push(BirParam { name: "top", slot: 2, ty: 1, convention: ParamConvention.Inout }) }
+    let slots: Vec<BirSlot> = [
+        BirSlot { id: 0, name: "st", ty: st, kind: if st == 2 { BirSlotKind.ParamValue } else { BirSlotKind.ParamBorrow } }
+        BirSlot { id: 1, name: "sp", ty: 1, kind: BirSlotKind.ParamValue }
+        BirSlot { id: 2, name: "top", ty: 1, kind: top }
+    ]
+    let regs: Vec<u32> = Vec.filled(8, 1u32)
+    for op in ops { if op is BirOp.LoadPlace { dst, place } {
+        if place.root == 0 && place.projections.len() == 0 { regs[dst.to_u64()] = st }
+        for p in place.projections { if p is BirProj.Index { elem_ty: read, .. } { regs[dst.to_u64()] = read } }
+    } }
+    let insts = insts_of(ops)
+    for i in 0..insts.len() {
+        insts[i].origin = .Some(10 + i.to_u32())
+        insts[i].ownership = match ops[i] {
+            BirOp.LoadPlace { dst, place } if place.root == 0 && place.projections.len() == 0 => .Some(OwnershipOp.Read { dst, access: BirMem.Root { at: place.clone() }, loan: 0 })
+            BirOp.LoadPlace { dst, place } => .Some(OwnershipOp.Copy { dst, access: BirMem.Root { at: place.clone() } })
+            BirOp.StorePlace { place, src } => .Some(OwnershipOp.Replace { access: BirMem.Root { at: place.clone() }, src: BirValueUse.Acquire { reg: src } })
+            _ => .None
+        }
+    }
+    let f = ir_probe_fn(0, params, slots, 1, regs, insts, ret)
+    m.functions = [BirFunctionEntry { def: 0, function: f }]
+    let wire = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
+    emit_fn_unit(ir_probe_unit(wire, [])?)?
+}
+
+/// Whether the subtraction kept a guard of its own.
+priv fn uf_two_guards(ir: str) -> bool {
+    assert ir.contains("call void @__blood_trap_integer_overflow(") && ir.contains("call void @__blood_trap_bounds(")
+    let own = ir.contains("call { i64, i1 } @llvm.usub.with.overflow.i64(")
+    assert own != ir.contains("  %uf_")
+    own
+}
+
+test "a small constant subtracted from an index shares the bounds check's guard" {
+    let ir = uf_ir([load_reg(0, 1), const_u64(1, 1), uf_sub(2, 0, 1), uf_read(3, 2, 1, .Checked)], 3)?
+    assert !uf_two_guards(ir)
+    // Each trap still blames its own expression: the subtraction is 12 and the read is 13.
+    let overflow = ir.find("call void @__blood_trap_integer_overflow(")?
+    let bounds = ir.find("call void @__blood_trap_bounds(")?
+    assert ir[overflow..ir.find_from("\n", overflow)?].contains("_12)")
+    assert ir[bounds..ir.find_from("\n", bounds)?].contains("_13,")
+    // `sp -= 1`, then `st[sp]`, through a local.
+    let stored: Vec<BirOp> = [
+        load_reg(0, 1), const_u64(1, 1), uf_sub(2, 0, 1)
+        BirOp.StorePlace { place: uf_place(2, []), src: 2 }, load_reg(4, 2), uf_read(3, 4, 1, .Checked)
+    ]
+    assert !uf_two_guards(uf_ir(stored, 3)?)
+    // A check in between asks for the underflow first.
+    let add = BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.IntAddChecked, lhs: 0, rhs: 0 }
+    let later = uf_ir([load_reg(0, 1), const_u64(1, 1), uf_sub(2, 0, 1), uf_read(4, 0, 1, .Checked), add, uf_read(3, 2, 1, .Checked)], 3)?
+    assert !uf_two_guards(later) && std.text.count(later, "icmp ult i64 %r_0, 1") == 3
+    // A `Vec`, which the checker borrows ahead of the read.
+    let get = BirOp.BufGet { dst: 3, source: .Place { place: uf_place(0, []) }, index: 2, bounds: .Checked, take: false }
+    assert !uf_two_guards(uf_ir([load_reg(0, 1), const_u64(1, 1), uf_sub(2, 0, 1), load_reg(4, 0), get], 3, 1, .Local, "x86_64-unknown-linux-gnu", 4)?)
+    // A `mut` parameter outlives the trap, so its caller could see the wrapped value.
+    assert uf_two_guards(uf_ir(stored, 3, 1, .ParamInout)?)
+}
+
+test "a Wasm unit asks for the underflow through one cold call that takes the wrapped index" {
+    let ir = uf_ir([load_reg(0, 1), const_u64(1, 3), uf_sub(2, 0, 1), uf_read(3, 2, 1, .Checked)], 3, 1, .Local, "wasm32-unknown-unknown")?
+    assert ir.contains("  %r_2 = sub i64 %r_0, 3\n")
+    let ask = ir.find("  call void @__blood_trap_underflow_if_id(i64 %r_2, i64 -3, i32 ")?
+    let line = ir[ask..ir.find_from("\n", ask)?]
+    // The call blames the subtraction, 12, and the trap after it the read, 13.
+    assert line.contains(", i32 12) cold")
+    let bounds = ir.find_from("  call void @__blood_trap_bounds_check_id(", ask)?
+    assert bounds == ask + line.len() + 1 && ir[bounds..ir.find_from("\n", bounds)?].contains(", i32 13)")
+    assert !ir.contains("  %uf_") && !ir.contains("call { i64, i1 } @llvm.usub.with.overflow.i64(")
+    // The handler traps from `2^64 - k` up and returns below it.
+    let rt = str.with_capacity(65536)
+    push_freestanding_traps_and_fail(mut rt, "", RtTrapOptions { unchecked: false, library: false, ignore_site: false })
+    assert rt.contains("%wrapped = icmp uge i64 %idx, %min\n")
+}
+
+test "a subtraction keeps its guard when the bounds check could pass or something could run first" {
+    let sub: Vec<BirOp> = [load_reg(0, 1), const_u64(1, 1), uf_sub(2, 0, 1)]
+    let read = uf_read(3, 2, 1, .Checked)
+    // `2^64 - k` could be a valid index, and a run-time `k` could be anything.
+    assert uf_two_guards(uf_ir([load_reg(0, 1), const_u64(1, 0x8000_0000), uf_sub(2, 0, 1), read.clone()], 3)?)
+    assert uf_two_guards(uf_ir([load_reg(0, 1), uf_sub(2, 0, 0), read.clone()], 3)?)
+    // Zero-sized elements: a slice of them can be `u64::MAX` long.
+    assert uf_two_guards(uf_ir(uf_then(sub, [uf_read(3, 2, 0, .Checked)]), 2, 0)?)
+    // The proof of `IndexMax` assumed the subtraction did not wrap.
+    assert uf_two_guards(uf_ir(uf_then(sub, [uf_read(3, 2, 1, .IndexMax { max: 9 })]), 3)?)
+    // A proved read in between has no cold edge, and its proof may need the subtraction.
+    assert uf_two_guards(uf_ir(uf_then(sub, [uf_read(5, 0, 1, .Proved), read.clone()]), 3)?)
+    assert !uf_two_guards(uf_ir(uf_then(sub, [uf_nested(5, 0, .Checked), uf_nested(3, 2, .Checked)]), 3, 3)?)
+    assert uf_two_guards(uf_ir(uf_then(sub, [uf_nested(5, 0, .Proved), uf_nested(3, 2, .Checked)]), 3, 3)?)
+    // The local no longer holds the difference.
+    let replaced: Vec<BirOp> = [
+        BirOp.StorePlace { place: uf_place(2, []), src: 2 }, BirOp.StorePlace { place: uf_place(2, []), src: 0 }
+        load_reg(4, 2), uf_read(3, 4, 1, .Checked)
+    ]
+    assert uf_two_guards(uf_ir(uf_then(sub, replaced), 3)?)
+}
+
+/// Runs `st[sp - K]`, after a read of `st[FIRST]`, for every length up to 4 and each `sp` around the edges, and checks the
+/// element or the trap against the two separate checks. `FIRST` is nothing, `sp`, or `sp - K` with
+/// a proof, true once the subtraction has passed, that it does not wrap.
+priv const UF_JUDGE_C: str = "#include <setjmp.h>
+#include <stdint.h>
+static jmp_buf out;
+const char owner[] __asm__(FN) = {0};
+_Noreturn void __blood_trap_integer_overflow(void *s) { longjmp(out, 1); }
+static uint64_t at;
+_Noreturn void __blood_trap_bounds(void *s, uint64_t i, uint64_t n) { at = i; longjmp(out, 2); }
+uint64_t probe(const uint64_t *p, uint64_t n, uint64_t sp);
+int main(void) {
+  static const uint64_t st[4] = {11, 22, 33, 44}, sps[] = {0, 1, 2, 3, 4, 5, 6, 7, UINT64_MAX - 1, UINT64_MAX};
+  for (uint64_t n = 0; n <= 4; n++) for (int i = 0; i < 10; i++) {
+    uint64_t sp = sps[i], got = 0;
+    int first = FIRST == 1 && sp >= n, want = sp < K ? 1 : first || sp - K >= n ? 2 : 0, trap = setjmp(out);
+    if (!trap) got = probe(st, n, sp);
+    if (trap == 2 && at != (first ? sp : sp - K)) return 1;
+    if (trap != want || (!want && got != st[sp - K])) return 1;
+  }
+  return 0;
+}
+"
+
+test "each length and index raises the trap that two guards raised" {
+    if !std.os.linux() || !(std.os.host_cpu() is std.os.CpuArch.X86_64) { return }
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc != ""
+        let dir = std.os.temp_dir("/tmp", "blood-index-underflow")?
+        for c in 0..9u64 {
+            let (k, first) = (c / 3 + 1, c % 3)
+            let ops: Vec<BirOp> = [load_reg(0, 1), const_u64(1, k), uf_sub(2, 0, 1)]
+            if first == 1 { ops.push(uf_read(4, 0, 1, .Checked)) }
+            if first == 2 {
+                ops.push(BirOp.Binary { dst: 5, operand_ty: 1, op: BirBinOp.IntSubNoWrap, lhs: 0, rhs: 1 })
+                ops.push(uf_read(4, 5, 1, .Checked))
+            }
+            ops.push(uf_read(3, 2, 1, .Checked))
+            let ir = uf_ir(ops, 3)?
+            // A promise that an underflow breaks would let LLVM drop the cold edges.
+            assert !uf_two_guards(ir) && !ir.contains(" = sub nuw i64 %r_0, ")
+            ir_judge(cc, "index_underflow", ir)?
+            let at = ir.find("define ")?
+            let name = ir[ir.find_from("@", at)?..ir.find_from("(", at)?]
+            let owner_at = ir.find(".fn_")?
+            let owner = ir[owner_at..ir.find_from(" ", owner_at)?].clone()
+            ir.push("define i64 @probe(ptr %p, i64 %n, i64 %sp) {\n  %r = call fastcc i64 $name(ptr %p, i64 %n, i64 %sp)\n  ret i64 %r\n}\n")
+            shard_test_write("$dir/uf.ll", ir)?
+            shard_test_write("$dir/uf.c", UF_JUDGE_C)?
+            for opt in ["-O0", "-O3"] {
+                let build = std.sys.command(cc)
+                for arg in ["-Wno-override-module", "-ffunction-sections", "-Wl,--gc-sections", opt.clone(), "-DFN=\"$owner\"", "-DK=$k", "-DFIRST=$first", "$dir/uf.c", "$dir/uf.ll", "-o", "$dir/uf"] { std.sys.arg(mut build, arg) }
+                let built = provide { std.sys.SystemProcess } { std.sys.Process.run_status(build)? }
+                assert built.stderr == "" && built.status is std.sys.Exit.Code { code: 0 }
+                let ran = provide { std.sys.SystemProcess } { std.sys.Process.run_status(std.sys.command("$dir/uf"))? }
+                assert ran.status is std.sys.Exit.Code { code: 0 }
+            }
+        }
+        std.os.remove_all(dir)?
+    }
+}

@@ -385,7 +385,7 @@ pub fn emit_binary(mut out: str, mut fe: FnEmitter, op: BirBinOp, x: BinOperands
             out.push("  %ovp_"); out.push_u64(n); out.push(" = call { "); out.push(ty); out.push(", i1 } @llvm."); out.push(name); out.push(".with.overflow."); out.push(ty); out.push("("); out.push(ty); out.push(" "); out.push(l); out.push(", "); out.push(ty); out.push(" "); out.push(r); out.push(")"); push_inst_end(mut out, fe)
             out.push("  %ovb_"); out.push_u64(n); out.push(" = extractvalue { "); out.push(ty); out.push(", i1 } %ovp_"); out.push_u64(n); out.push(", 1"); push_inst_end(mut out, fe)
             out.push("  br i1 %ovb_"); out.push_u64(n); out.push(", label %ov_trap_"); out.push_u64(n); out.push(", label %ov_ok_"); out.push_u64(n); out.push(cold_branch_prof(ColdEdge.Then)); push_inst_end(mut out, fe)
-            out.push("ov_trap_"); out.push_u64(n); out.push(":\n"); inst_trap(mut out, mut fe, "integer_overflow"); out.push("ov_ok_"); out.push_u64(n); out.push(":\n")
+            out.push("ov_trap_"); out.push_u64(n); out.push(":\n"); settle_owed_underflow(mut out, mut fe, ""); inst_trap(mut out, mut fe, "integer_overflow"); out.push("ov_ok_"); out.push_u64(n); out.push(":\n")
             out.push("  "); out.push(d); out.push(" = extractvalue { "); out.push(ty); out.push(", i1 } %ovp_"); out.push_u64(n); out.push(", 0"); push_inst_end(mut out, fe)
         }
         BirBinOp.IntDivChecked | BirBinOp.IntRemChecked | BirBinOp.IntDivNonZero | BirBinOp.IntRemNonZero => {
