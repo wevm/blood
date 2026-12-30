@@ -103,6 +103,9 @@ pub struct LinkInputs {
     /// Optional resolved Windows PE resource metadata for the entry package (`None` keeps the
     /// default compiler metadata and embeds no icon).
     pub win_res: Option<WinResMeta> = .None
+    /// A `startup.order` file whose functions a Release ELF link through `ld.lld` places first, in
+    /// file order (empty: none).
+    pub order_file: str = ""
 }
 
 /// Whether `target` emits Mach-O (`compiler.ObjFormat.MachO`), whose `ld64` strips dead code with
@@ -1187,6 +1190,16 @@ pub fn link_emit_relocs_args_for(plan: LinkPlan, emit_relocs: bool) -> Vec<str> 
     ["-Wl,--emit-relocs"]
 }
 
+/// The arguments that place the functions `order_file` names first in a Release ELF image: code a
+/// program runs while it starts then sits on few pages, so the kernel maps it with few faults. Only
+/// `ld.lld` takes the file. Names the image does not hold are skipped, so one package's file serves
+/// every program that uses the package.
+priv fn link_order_args_for(plan: LinkPlan, order_file: str, lld: LinkLld) -> Vec<str> {
+    if order_file == "" || lld is LinkLld.Absent || !(plan.purpose is EmitPurpose.Release) || !link_is_image(plan.kind) { return [] }
+    if !(plan.target.obj_format() is compiler.ObjFormat.Elf) { return [] }
+    ["-Wl,--no-warn-symbol-ordering", "-Xlinker", "--symbol-ordering-file=$order_file"]
+}
+
 /// The linker's own inputs for `purpose`: a Release binary folds identical functions, packs
 /// its relative relocations (unless `NO_RELR_ENV` is `1`) and drops the symbol table, while a
 /// test binary adds nothing, so `blood test`'s 147 ms link stays the one it has today.
@@ -2068,6 +2081,7 @@ pub fn link_argv_with_ver(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str
     for a in link_tls_args_for(plan, lld, knobs) { out.push(a.clone()) }
     for a in link_pgo_args_for(plan, knobs.pgo) { out.push(a.clone()) }
     for a in link_pgo_layout_args_for(plan, lld, knobs) { out.push(a.clone()) }
+    for a in link_order_args_for(plan, inputs.order_file, lld) { out.push(a.clone()) }
     for a in san_args { out.push(a.clone()) }
     for a in relocs { out.push(a.clone()) }
     if keep_syms && WinPdbMode.for_profile(target.profile(), inputs.ld_flags) is .Managed {

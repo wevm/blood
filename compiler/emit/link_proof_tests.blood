@@ -2276,6 +2276,29 @@ priv fn lpt_sample_ico(tag: u8) -> Vec<u8> {
     b.into_vec()
 }
 
+test "a startup.order file's path and contents are part of a link's identity" {
+    provide { std.os.Libc } {
+        let mem = blood.drive_core.mem_files()
+        // Build via native_link_from_spec so dropping LinkSpec.order_file forwarding fails this test.
+        let spec = native_link_from_spec(move blood.drive_core.LinkSpec { order_file: "/pkg/startup.order" })
+        assert !lp_spec_digest(spec, "cc", "/objs").eq(lp_spec_digest(NativeLinkSpec {}, "cc", "/objs"))
+        let cc = CcIdentity { version: "clang-21", target: "x86_64-linux-gnu", flags: ["-O0"] }
+        let .Some((pf, _)) = lp_preflight(spec, .Release, .Executable, "linux-x64", "/objs", "clang", cc) else {
+            assert false
+            return
+        }
+        let missing = std.bytes.Bytes.new()
+        assert !lp_hash_order_file(pf, mut mem, mut missing)
+        let first = std.bytes.Bytes.new()
+        blood.drive_core.disk_replace(mut mem, "/pkg/startup.order", std.bytes.of_str("a\nb\n"))?
+        assert lp_hash_order_file(pf, mut mem, mut first)
+        let second = std.bytes.Bytes.new()
+        blood.drive_core.disk_replace(mut mem, "/pkg/startup.order", std.bytes.of_str("b\na\n"))?
+        assert lp_hash_order_file(pf, mut mem, mut second)
+        assert !std.bytes.eq(first.view_of(), second.view_of())
+    }
+}
+
 test "prove_native_inputs hashes Windows win_res metadata and .ico bytes and fails closed on invalid inputs" {
     provide { std.os.Libc } {
         let old_lib = provide { std.sys.SystemEnv } { std.sys.Env.var("LIB") }

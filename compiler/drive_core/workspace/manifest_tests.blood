@@ -965,6 +965,32 @@ test "pkg_decode parses optional Package.windows metadata without enabling ffi a
     assert mt_windows_manifest_refused("Package { name: \"a\", windows: Windows { product_name: \"x\" } }\n")?
 }
 
+test "pkg_native_link finds the nearest startup.order on ordinary ELF links" {
+    provide { std.os.Libc } {
+        let d = mem_files()
+        disk_replace(mut d, "ws/workspace.blood", std.bytes.of_str("Workspace { members: [\"app\", \"mid\", \"far\", \"near\"] }\n"))?
+        disk_replace(mut d, "ws/app/package.blood", std.bytes.of_str("Package { name: \"app\", deps: [Dep { name: \"mid\" }, Dep { name: \"near\" }] }\n"))?
+        disk_replace(mut d, "ws/app/main.blood", std.bytes.of_str("namespace app\npub fn main() -> u8 { 0 }\n"))?
+        disk_replace(mut d, "ws/mid/package.blood", std.bytes.of_str("Package { name: \"mid\", deps: [Dep { name: \"far\" }] }\n"))?
+        disk_replace(mut d, "ws/far/package.blood", std.bytes.of_str("Package { name: \"far\" }\n"))?
+        disk_replace(mut d, "ws/near/package.blood", std.bytes.of_str("Package { name: \"near\" }\n"))?
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "linux-x64")?.order_file == ""
+
+        // A dependency's file needs no `ffi`, and a direct dependency's wins over a deeper one's.
+        disk_replace(mut d, "ws/far/startup.order", std.bytes.of_str("main\n"))?
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "linux-x64")?.order_file == "ws/far/startup.order"
+        disk_replace(mut d, "ws/near/startup.order", std.bytes.of_str("main\n"))?
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "linux-arm64")?.order_file == "ws/near/startup.order"
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "macos-arm64")?.order_file == ""
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "windows-x64")?.order_file == ""
+        assert pkg_native_validated(mut d, "ws", "app/main.blood", "linux-x64", .None, true)?.order_file == ""
+
+        // The entry package's own file comes first.
+        disk_replace(mut d, "ws/app/startup.order", std.bytes.of_str("main\n"))?
+        assert pkg_native_link(mut d, "ws", "app/main.blood", "linux-x64")?.order_file == "ws/app/startup.order"
+    }
+}
+
 test "pkg_native_link resolves win_res for user Windows builds only and preserves compiler metadata" {
     provide { std.os.Libc } {
         let d = mem_files()

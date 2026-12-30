@@ -41,6 +41,23 @@ test "only Windows targets link the MSVC CRT, system libraries, PDB and resource
     }
 }
 
+test "only a Release ELF image linked by ld.lld takes a startup.order file" {
+    let inputs = LinkInputs { order_file: "/pkg, a/startup.order" }
+    let flag = "--symbol-ordering-file=/pkg, a/startup.order"
+    for t in target_test_all_canonical() {
+        for purpose in [EmitPurpose.Dev, EmitPurpose.Release, EmitPurpose.Test] {
+            for lld in [LinkLld.Lld, LinkLld.Absent] {
+                let plan = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", purpose, target: t }
+                let want = purpose is .Release && lld is .Lld && t.is_elf()
+                let argv = link_argv(plan, inputs, "r.rsp", "r.tmp", lld)
+                assert argv.contains(flag) == want
+                assert argv.contains("-Wl,--no-warn-symbol-ordering") == want
+                assert !link_argv(plan, LinkInputs {}, "r.rsp", "r.tmp", lld).contains("-Wl,--no-warn-symbol-ordering")
+            }
+        }
+    }
+}
+
 test "drive test_runner: an ELF link keeps lld and --gc-sections, and a Darwin test link omits -dead_strip" {
     let lin = LinkPlan { objects: ["/o/a.o"], out_path: "out/app", target: LINUX_X64 }
     let largv = link_argv(lin, LinkInputs {}, "r.rsp", "r.tmp", LinkLld.Versioned { ver: 23 })

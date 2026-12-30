@@ -37,6 +37,9 @@ pub struct LinkSpec {
     /// links. Never written in a `Link` block; `PkgNativeResolver.resolve` fills it from the entry
     /// package's `name`, `version`, and optional `windows` section alone.
     pub win_res: Option<WinResMeta> = .None
+    /// The nearest `startup.order` file on ordinary (non-test) ELF links: the entry package's own,
+    /// else the first one its dependencies hold, breadth first. Never written in a `Link` block.
+    pub order_file: str = ""
 }
 
 /// Optional Windows PE resource metadata declared by `Package { windows: Windows { .. } }`.

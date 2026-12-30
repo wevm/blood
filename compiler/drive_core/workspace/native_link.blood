@@ -823,8 +823,45 @@ priv fn PkgNativeResolver.resolve_scoped(mut r: PkgNativeResolver, mut disk: Dis
     if os is .Windows && !takes_tests {
         out.win_res = pkg_win_res_for_home(mut disk, r.found[home], r.clean, r.vouched, r.package_cache)?
     }
+    if !takes_tests && !(os is .Windows | .MacOs) {
+        out.order_file = pkg_order_file(mut disk, r.found, home, r.clean, r.package_cache)?
+    }
     r.by_home.insert(move key, out.clone())
     out
+}
+
+/// The file a package lists its startup functions in, one symbol a line, in the order they run.
+priv const ORDER_FILE_NAME: str = "startup.order"
+
+/// The path of the nearest [[ORDER_FILE_NAME]]: `home`'s own, else the first one its dependencies
+/// hold, breadth first, or `""`. The file only orders code the program already holds, so it needs
+/// no `ffi` and no `allow_ffi`.
+priv fn pkg_order_file(
+    mut disk: Disk, found: Vec<PkgFound>, home: u64, root: str, package_cache: Option<str>,
+) -> str needs { std.os.Libc } fails { WorkspaceFault } {
+    let seen: Set<u64> = Set.new<u64>()
+    let work: Vec<u64> = [home]
+    loop (k: u64 = 0u64) {
+        if k >= work.len() { break "" }
+        let i = work[k]
+        if seen.insert(i) {
+            let dir = found[i].dir
+            let (phys_root, phys_dir) = pkg_physical_anchor(disk, root, dir, package_cache)?
+            let path = pkg_link_path(phys_root, phys_dir, ORDER_FILE_NAME)
+            let here = try { let _ = disk_size(mut disk, path)?; true } catch {
+                std.NotFound { .. } => false
+                IoFailed { .. } => fail WorkspaceFault.Unreadable { path }
+            }
+            if here {
+                pkg_link_nested_path(mut disk, dir, phys_root, phys_dir, ORDER_FILE_NAME)?
+                break path
+            }
+            for d in found[i].manifest.deps {
+                if pkg_dep_index(found, dir, d) is Option.Some(j) { work.push(j) }
+            }
+        }
+        continue(k + 1u64)
+    }
 }
 
 /// Validate `f`'s optional `windows.icon` path against reserved `.blood`, symbolic links, and
