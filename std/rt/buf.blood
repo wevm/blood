@@ -85,6 +85,43 @@ pub fn rt_host_alloc_aligned(bytes: u64, align: u64) -> u64 {
     }
 }
 
+/// The startup region's size. A short command allocates less than this in its whole life.
+priv const STARTUP_BYTES: u64 = 262144
+/// The largest block the startup region serves.
+priv const STARTUP_BLOCK_MAX: u64 = 32768
+
+/// A buffer block of `bytes` bytes, 16-byte aligned, for a program with no sanitizer on: from the
+/// startup region while it lasts, else the host's. On Linux the first [[STARTUP_BYTES]] of buffer
+/// blocks come from one mapping and never go back to the host ([[rt_host_free]]), so a program
+/// that allocates little neither maps nor unmaps a block. musl's `malloc` would do both for
+/// each size it sees first. A thread's free lists still reuse the blocks.
+@cold
+@overflow(wrap)
+priv fn block_host(bytes: u64) -> u64 {
+    if std.os.linux() && bytes <= STARTUP_BLOCK_MAX {
+        let used = rt_atomic_load_u64(root_at(ROOT_STARTUP_USED), 0)
+        if used < STARTUP_BYTES {
+            let take = (bytes + 15) & ~15u64
+            // Two threads may both pass the test above, so what the add answers decides.
+            let at = rt_atomic_add_i64(root_at(ROOT_STARTUP_USED), 0, take.to_i64()).to_u64()
+            if at + take <= STARTUP_BYTES {
+                let base = map_table_once(root_at(ROOT_STARTUP_BASE), STARTUP_BYTES)
+                if base != 0 { return base + at }
+            }
+        }
+    }
+    rt_host_alloc_aligned(bytes, 16)
+}
+
+/// Whether `addr` is a block of the startup region ([[block_host]]).
+@inline(always)
+@overflow(wrap)
+priv fn startup_holds(addr: u64) -> bool {
+    if !std.os.linux() { return false }
+    let base = rt_atomic_load_u64(root_at(ROOT_STARTUP_BASE), 0)
+    base != 0 && addr - base < STARTUP_BYTES
+}
+
 /// The runtime's `malloc`: a 16-byte aligned block of `bytes` bytes, or zero when the host refuses.
 /// `BLOOD_RT_GUARD=1` sends it to the page-guarded vault (`std/rt_guard.blood`), which answers
 /// zero only when the host refused the reservation; every other mode takes the host's `malloc`.
@@ -104,8 +141,9 @@ pub fn rt_free(addr: u64) {
     if std.os.target_os() != 3u8 && rt_guard_holds(addr) { rt_guard_free(addr) } else { rt_free_host(addr) }
 }
 
-/// Frees a non-slab block from [[rt_host_alloc_aligned]] or [[block_fresh]]: a guarded block goes
-/// back to the vault, any other to `_aligned_free` on Windows or `free` elsewhere.
+/// Frees a non-slab block from [[rt_host_alloc_aligned]], [[block_host]] or [[block_fresh]]: a
+/// guarded block goes back to the vault, a startup block stays where it is, any other goes to
+/// `_aligned_free` on Windows or `free` elsewhere.
 @inline
 @overflow(trap)
 priv fn rt_host_free(addr: u64) {
@@ -114,7 +152,7 @@ priv fn rt_host_free(addr: u64) {
             rt_guard_free(addr)
         } else if std.os.target_os() == 2u8 {
             provide { std.rt.WinRtSys } { std.rt.WinRtSys.aligned_free(std.rt.win_opt_ptr(addr)) }
-        } else {
+        } else if !startup_holds(addr) {
             rt_free_host(addr)
         }
     }
@@ -483,8 +521,8 @@ priv fn block_new(k: u64, align: u64, flags: u64) -> u64 {
             }
         }
         block_new_slow(k, align, flags)
-    } else if std.os.target_os() != 2u8 && align <= 16u64 && (flags & CACHE_GUARD_ON) == 0u64 {
-        rt_alloc_host(alloc_size(k))
+    } else if std.os.target_os() != 2u8 && align <= 16u64 && (flags & CACHE_SAN_ACTIVE) == 0u64 {
+        block_host(alloc_size(k))
     } else {
         block_new_slow(k, align, flags)
     }
@@ -1829,7 +1867,10 @@ priv fn buf_block_flags(total: u64, align: u64, flags: u64) -> u64 {
     // would move the trailing guard page away from the last requested byte.
     if (flags & CACHE_GUARD_ON) != 0u64 { return block_fresh_guarded(total, align) }
     let k: u64 = class_of(total);
-    if k >= BUF_CACHE_CLASSES { maybe_tune_glibc_mmap(total, flags); rt_host_alloc_aligned(total, align) } else { cache_take(k, align, flags) }
+    if k >= BUF_CACHE_CLASSES {
+        maybe_tune_glibc_mmap(total, flags)
+        if align <= 16u64 && (flags & CACHE_SAN_ACTIVE) == 0u64 { block_host(total) } else { rt_host_alloc_aligned(total, align) }
+    } else { cache_take(k, align, flags) }
 }
 
 /// A block of at least `total` bytes aligned to `align`: the smallest cached class that holds it,
@@ -3000,7 +3041,7 @@ priv fn buf_grow_span_k0(elem_size: u64) -> (u64, u64) {
 @cold
 @overflow(wrap)
 priv fn buf_grow_val_miss(k: u64, bsz: u64, elem_size: u64, site: u64) -> (u64, u64) {
-    let raw: u64 = if k < SLAB_CLASSES { block_new(k, 16u64, CACHE_SAN_INIT) } else { rt_host_alloc_aligned(bsz, 16u64) };
+    let raw: u64 = if k < SLAB_CLASSES { block_new(k, 16u64, CACHE_SAN_INIT) } else { block_host(bsz) };
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
     buf_heap_bytes_add(bsz);
     let (sp, gd): (u64, u64) = if k == 0u64 { buf_grow_span_k0(elem_size) } else { buf_grow_span_4_8(bsz, elem_size) };
@@ -3136,7 +3177,7 @@ priv fn buf_reallocs_flags(data: u64, cap: u64, new_cap: u64, elem_size: u64, el
         let max_items = DARWIN_REALLOC_MAX_BYTES - BUF_GUARD_BYTES
         old_items <= max_items || new_items <= max_items || cap == new_cap
     } else {
-        true
+        !startup_holds(data)
     }
 }
 
@@ -3144,8 +3185,8 @@ priv fn buf_reallocs_flags(data: u64, cap: u64, new_cap: u64, elem_size: u64, el
 /// sit past the slab classes (`class >= SLAB_CLASSES`, so `total > 64`: host-backed cache classes
 /// `BUF_CACHE_CELL_CLASSES..BUF_CACHE_CLASSES` and uncached classes), so the block is the host's own
 /// `malloc` one (never a slab's) and so
-/// is the result; the item needs no more than `malloc`'s 16-byte alignment; and no sanitizer is on
-/// (`BLOOD_RT_SCRUB=1` fills a block before its free, `BLOOD_RT_NOCACHE=1` keeps plain
+/// is the result; the item needs no more than `malloc`'s 16-byte alignment; it is no startup block
+/// ([[block_host]]); and no sanitizer is on (`BLOOD_RT_SCRUB=1` fills a block before its free, `BLOOD_RT_NOCACHE=1` keeps plain
 /// `malloc`/`free`, and a stale pointer to a grown block must stay detectably freed), nor unread
 /// yet. Always `false` on Windows: MSVC `_aligned_realloc` requires matching the original
 /// allocation alignment, so Windows grows through fresh-block-and-copy. On macOS, cross-size
@@ -3314,7 +3355,7 @@ priv fn buf_regrow_span(usable: u64, elem_size: u64) -> (u64, u64) {
 @cold
 @overflow(wrap)
 priv fn buf_regrow_empty_miss(k: u64, bsz: u64, elem_size: u64, wanted_len: u64, site: u64) -> (u64, u64, u64) {
-    let raw: u64 = if k < SLAB_CLASSES { block_new(k, 16u64, CACHE_SAN_INIT) } else { rt_host_alloc_aligned(bsz, 16u64) };
+    let raw: u64 = if k < SLAB_CLASSES { block_new(k, 16u64, CACHE_SAN_INIT) } else { block_host(bsz) };
     if raw == 0u64 { rt_trap(TRAP_ARENA_OUT_OF_MEMORY, site) }
     buf_heap_bytes_add(bsz);
     let (alloc_cap, guard_off): (u64, u64) = buf_regrow_span(bsz - BUF_GUARD_BYTES, elem_size);

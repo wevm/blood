@@ -802,6 +802,7 @@ priv fn words_kept(h: u64, n: u64) -> bool {
 
 test "a host block in a non-slab class regrows by realloc, keeping its bytes, zeroing its guard and counting one allocation" {
     let saved = with_sanitizer(0u64)
+    startup_spend()
     let h = buf_alloc_checked(buf_cap(1000u64), 8u64, 0u64)
     if std.os.target_os() == 2u8 {
         // Windows MSVC `_aligned_realloc` requires matching the original alignment, so

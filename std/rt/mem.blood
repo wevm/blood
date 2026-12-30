@@ -220,6 +220,9 @@ priv const ROOT_RUN_SIG_PENDING: u64 = 232
 /// [[ROOT_RUN_SIG_PENDING]], written once before [[ROOT_LIBLLVM_TARGETS]] bit 30 is set,
 /// `compiler/emit/libllvm.blood`).
 pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
+/// The startup region's address and the bytes handed out from it (`std/rt/buf.blood`, Linux).
+priv const ROOT_STARTUP_BASE: u64 = 240
+priv const ROOT_STARTUP_USED: u64 = 248
 /// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
 /// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
 pub const ROOT_HOT_TBL_STATE: u64 = 256u64;

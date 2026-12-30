@@ -329,9 +329,40 @@ test "Vec, Bytes and 32-byte aligned items grow and shrink across 16..8192 bound
     }
 }
 
+/// Uses up the startup region, so that every later host block is the host's and may `realloc`.
+priv fn startup_spend() { rt_atomic_store_u64(root_at(ROOT_STARTUP_USED), 0, STARTUP_BYTES) }
+
+test "startup blocks never reach the host, grow by copying, and give way to the host when spent" {
+    if !std.os.linux() || rt_sanitize_flags() != CACHE_SAN_INIT { return }
+    buf_flush()
+    let bytes = STARTUP_BLOCK_MAX
+    if rt_atomic_load_u64(root_at(ROOT_STARTUP_USED), 0) + 2 * bytes > STARTUP_BYTES { return }
+    let first = buf_block(bytes, 16)
+    let second = buf_block(bytes - 5, 16)
+    assert startup_holds(first) && startup_holds(second) && second != first
+    let wide = buf_block(bytes, 64)
+    assert !startup_holds(wide)
+    buf_free_bytes(wide, bytes)
+    let base = rt_atomic_load_u64(root_at(ROOT_STARTUP_BASE), 0)
+    assert startup_holds(base) && startup_holds(base + STARTUP_BYTES - 1)
+    assert !startup_holds(base - 1) && !startup_holds(base + STARTUP_BYTES)
+
+    for i in 0..4000 { rt_store_u8(first, i, rr_byte_at(i)) }
+    let grown = buf_resize_aligned(first, 4000, 4000, 40000, class_of(40000 + BUF_GUARD_BYTES), 1, 16, 0, CACHE_SAN_INIT)
+    assert !startup_holds(grown) && rr_bytes_match(grown, 4000)
+    buf_free_bytes(grown, 40000 + BUF_GUARD_BYTES)
+    buf_free_bytes(second, bytes - 5)
+
+    startup_spend()
+    let host = buf_block(bytes, 16)
+    assert host != 0 && !startup_holds(host)
+    buf_free_bytes(host, bytes)
+}
+
 test "sub-4KiB resize swaps into a warm TLS head across classes 2..14 and handles same-class, full old list, uncached shrink, and clamping" {
     if std.os.target_os() == 2u8 || std.os.target_os() == 3u8 { return () }
     let saved = tls_get(TLS_FLAGS)
+    startup_spend()
     buf_flush()
     tls_set(TLS_FLAGS, CACHE_SAN_INIT)
 
