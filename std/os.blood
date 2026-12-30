@@ -407,6 +407,10 @@ pub fn std.os.filter(body: |[u8], mut std.bytes.Bytes| -> ()) needs { std.os.Lib
     }
 }
 
+/// Prototype. Ends the process with exit status `code` without returning, running drops or needing
+/// [[std.os.Libc]]. Write any buffered output first.
+pub fn std.os.exit_now(code: u8) { provide { std.sys.ProcSys } { std.sys.ProcSys._exit(code.to_i32()) } }
+
 /// Ends the process with exit status `code`, without returning. To set the status when a program
 /// finishes normally, return a `u8` from `main`, which needs no FFI.
 pub fn std.os.exit(code: u8) needs { std.os.Libc } {
