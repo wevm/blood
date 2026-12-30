@@ -74,7 +74,7 @@ test "emit_build_direct_input_scanned_labeled_for gates disk-cache I/O on disk_c
         "disk_cached", ",", "objs_dir", ",", "path", ",", ")",
     ]
     let saved_call = [
-        "emit_scan_flags_saved_with", "(", "move", "loaded", ",", "prog", ",",
+        "emit_scan_flags_saved_with", "(", "move", "loaded", ",", "mut", "prog", ",",
         "const_by_hash", ",", "false", ",", "emitter", ",", "workers", ",", "mut", "cache", ",",
         "disk_cached", ",", "objs_dir", ",", "path", ",", ")",
     ]

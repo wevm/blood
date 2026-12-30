@@ -177,7 +177,7 @@ priv fn emit_intern_fn_bucket_key(mut key_intern: compiler.TableIndex, mut uniq_
 priv fn emit_colocate_eligible(units: [DirectFnUnit], rt: Set<blood.link.UnitId>) -> std.BitSet {
     let eligible: std.BitSet = std.BitSet.with_capacity(units.len)
     for i in 0..units.len {
-        if !rt.contains(units[i].id) && units[i].unit.body.len() <= EMIT_FN_COLOCATE_MAX_BYTES {
+        if !rt.contains(units[i].id) && emit_fn_body_len(units[i]) <= EMIT_FN_COLOCATE_MAX_BYTES {
             let _ = eligible.set(i)
         }
     }

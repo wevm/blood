@@ -87,6 +87,9 @@ pub struct ClosedBundle {
     /// The `Key.Inst` head this close stamped at: the view, the stages and the specialization
     /// universe. Zero when the view carried no stamp.
     inst_head: blood.Hash = blood.Hash { a: 0u64, b: 0u64, c: 0u64, d: 0u64 }
+    /// Backing reader for any `FinalUnit` whose `lazy` handle is `.Some` (populated only by
+    /// `QuerySession.closed_with_link_lazy`; `.None` on every eager bundle).
+    pub body_store: Option<CloseBodyStore> = .None
 }
 
 /// The roots `b` was closed from, canonical: its entry, or its tests in dispatch order.
@@ -164,8 +167,7 @@ priv const RUNNER_FIBER_ONLY_SYMS: [compiler.SymbolHash; 7] = [
 
 /// Whether `close_build_test_cones` keeps a boundary's internal `TestTier` flags or drops
 /// `.HostEffectful` paths reaching host ops only through it to uncached `TestTier.RunDependent`
-/// (matching `UNIT_FLAG_VM_STRING_ALLOC`, while keeping the boundary and its callees inside
-/// `cone_obj_digest`).
+/// (while keeping the boundary and its callees inside `cone_obj_digest`).
 @derive(Copy, Eq)
 priv enum RtBoundaryTier { Inherit, RunDependent }
 
@@ -432,6 +434,9 @@ pub struct FinalUnit {
     content: blood.Hash
     content_digest: blood.Hash = blood.Hash { a: 0, b: 0, c: 0, d: 0 }
     unit: blood.link.LinkUnit
+    /// When `.Some`, `unit.unit` holds only `hash` (empty `body`/`strings`/`types`/`refs`) until
+    /// `ClosedBundle.materialize_units` or `CloseBodyStore.load_verified` loads the chunk frame.
+    pub lazy: Option<LazyUnitBody> = .None
 }
 
 /// Compile-time `derive_key` chaining values for the unit-content and unit-stamp domains.
