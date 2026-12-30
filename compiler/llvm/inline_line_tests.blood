@@ -122,7 +122,8 @@ test "ARRAY_PLACE_INLINE_LINE gives fixed-array leaves a 128-op ceiling above IN
     assert ARRAY_PLACE_INLINE_LINE == 128 && ARRAY_PLACE_INLINE_LINE > INLINE_LINE
     // 1 block, so op_count = weight - 1.
     let mid_arr = emit_leaf_ir(1, 39, Option.None)?
-    assert mid_arr.contains(" alwaysinline ")
+    // The pair marks an inline chosen here, which `--opt z` undoes; `@inline(always)` has one word.
+    assert mid_arr.contains(" alwaysinline inlinehint ")
     let at_cap = emit_leaf_ir(1, ARRAY_PLACE_INLINE_LINE - 1, Option.None)?
     assert at_cap.contains(" alwaysinline ")
     let over_cap = emit_leaf_ir(1, ARRAY_PLACE_INLINE_LINE, Option.None)?

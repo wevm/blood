@@ -1635,6 +1635,7 @@ fn qv2_artifacts(
         let is_wasm = (try blood.drive_core.Target.parse_or_host(triple)).ok() is Option.Some(pt) && pt.is_wasm()
         let native_spec: blood.emit.NativeLinkSpec = if is_wasm {
             let reached = qv2_reached_packages(link, env.program.pkgs, env.program.names)
+            for pkg in qv2_called_packages(mut disk, library, root.native) { let _ = reached.insert(pkg.clone()) }
             build_product_reach(mut product, reached)
             let root_key = checkout_dir_key(disk, env.checkout.to_owned()) ?? env.checkout.to_owned()
             qv2_wasm_filter_native(mut disk, root_key, reached, root.native, triple)

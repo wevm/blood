@@ -213,8 +213,28 @@ priv fn cow_c_preserves(f: BirFunction, m: BirModule, abi: AbiMemo, frame: Value
     cow_inst_preserves_key(f, m, abi, frame, exposed, ir_probe_inst(op), op, key, mut defs, mut reads, mut sbuf)
 }
 
+/// A `__blood_buf_cow_*` definition that lends a C stub the handle in memory:
+/// `void *stub(void *handle, uint64_t len, uint64_t len, void *site)`.
+priv fn cow_c_shim(sym: str, stub: str) -> str {
+    let ht = "{ ptr, i64, i64 }"
+    let s = "define hidden fastcc $ht @$sym(ptr %d, i64 %n, ptr %s) {\n  %t = alloca $ht, align 8\n"
+    s.push("  %v0 = insertvalue $ht zeroinitializer, ptr %d, 0\n  %v1 = insertvalue $ht %v0, i64 %n, 1\n")
+    s.push("  store $ht %v1, ptr %t, align 8\n  %r = call ptr @$stub(ptr %t, i64 %n, i64 %n, ptr %s)\n")
+    s.push("  %v = load $ht, ptr %t, align 8\n  ret $ht %v\n}\n")
+    s
+}
+
+/// `ptr name(ptr handle, i64 len)` for C: detach the handle through `@sym` and store it back.
+priv fn cow_c_caller(name: str, sym: str) -> str {
+    let ht = "{ ptr, i64, i64 }"
+    let s = "define ptr @$name(ptr %p, i64 %len) #0 {\n  %d = load ptr, ptr %p, align 8\n"
+    s.push("  %v = call fastcc $ht @$sym(ptr %d, i64 %len, ptr null)\n  store $ht %v, ptr %p, align 8\n")
+    s.push("  %r = extractvalue $ht %v, 0\n  ret ptr %r\n}\n")
+    s
+}
+
 priv fn cow_c_count(ir: str) -> u64 {
-    std.text.count(ir, "call ptr @__blood_buf_cow_")
+    std.text.count(ir, "call fastcc { ptr, i64, i64 } @__blood_buf_cow_")
 }
 
 test "cow intra-block: preserves active key across non-aliasing Calls and passes ir_judge" {

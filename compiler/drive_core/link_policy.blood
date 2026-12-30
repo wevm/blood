@@ -2279,6 +2279,11 @@ pub fn link_wasm_args(target: Target, kind: LinkKind, purpose: EmitPurpose, keep
     out
 }
 
+/// The comma-separated target features a WebAssembly link's LTO backend generates code with.
+pub fn link_wasm_features(plan: LinkPlan) -> str {
+    if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
+}
+
 /// Every argument after `wasm-ld` for one WebAssembly link: the response file of objects, the
 /// output, the linker's own flags, then the search dirs, archives and ld flags a package
 /// declared. Frameworks are Apple's alone, so a wasm link never reads them. Callers executing
@@ -2291,8 +2296,7 @@ pub fn link_wasm_argv(plan: LinkPlan, inputs: LinkInputs, rsp: str, tmp: str) ->
     out.push(safe_arg_path(tmp))
     for a in link_wasm_args(plan.target, plan.kind, plan.purpose, plan.keep_syms, plan.knobs.opt, plan.wasm_stack_size) { out.push(a.clone()) }
     if plan.purpose is EmitPurpose.Release {
-        let feats = if plan.wasm_lto_features != "" { plan.wasm_lto_features.clone() } else { WASM_DEFAULT_LTO_FEATURES.clone() }
-        out.push("--mllvm=-mattr=${feats}")
+        out.push("--mllvm=-mattr=${link_wasm_features(plan)}")
         if !(plan.knobs.lto is LtoMode.Full) {
             let has_cache = if link_thinlto_cache_dir(plan, .Absent, plan.knobs) is .Some(cache_dir) && cache_dir != "" {
                 out.push("--thinlto-cache-dir=${cache_dir}")

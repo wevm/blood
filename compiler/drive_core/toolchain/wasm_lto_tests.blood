@@ -1,0 +1,245 @@
+/// The post-LTO edit of `fastcc` calls on WebAssembly, as text and as linked modules that run.
+namespace blood.drive_core;
+
+/// The module every edit of a pair refers to: the three result globals.
+priv const LTO_GLOBALS: str = "@__blood_wasm_result1 = external hidden addrspace(1) global i64\n@__blood_wasm_result2 = external hidden addrspace(1) global i64\n@__blood_wasm_result3 = external hidden addrspace(1) global i64\n"
+
+test "wasm lto edit returns a pair's second word through a global" {
+    let ir = """
+define hidden fastcc noundef { i64, ptr } @both(i64 noundef %a) unnamed_addr #0 {
+  %r1 = insertvalue { i64, ptr } %r0, ptr null, 1
+  ret { i64, ptr } %r1, !dbg !4
+}
+
+define i64 @user(i64 %a) {
+  %r = tail call fastcc { i64, ptr } @both(i64 %a), !dbg !5
+  %x = extractvalue { i64, ptr } %r, 1
+  tail call fastcc { i64, ptr } @both(i64 %a)
+  ret i64 0
+}
+"""
+    let want = """
+define hidden fastcc noundef i64 @both(i64 noundef %a) unnamed_addr #0 {
+  %r1 = insertvalue { i64, ptr } %r0, ptr null, 1
+  %wasm.r1.0 = extractvalue { i64, ptr } %r1, 0
+  %wasm.r1.1 = extractvalue { i64, ptr } %r1, 1
+  %wasm.w1.1 = ptrtoint ptr %wasm.r1.1 to i64
+  store volatile i64 %wasm.w1.1, ptr addrspace(1) @__blood_wasm_result1
+  ret i64 %wasm.r1.0, !dbg !4
+}
+
+define i64 @user(i64 %a) {
+  %wasm.c2.0 = tail call fastcc i64 @both(i64 %a), !dbg !5
+  %wasm.g2.1 = load volatile i64, ptr addrspace(1) @__blood_wasm_result1
+  %wasm.c2.1 = inttoptr i64 %wasm.g2.1 to ptr
+  %wasm.i2.0 = insertvalue { i64, ptr } poison, i64 %wasm.c2.0, 0
+  %r = insertvalue { i64, ptr } %wasm.i2.0, ptr %wasm.c2.1, 1
+  %x = extractvalue { i64, ptr } %r, 1
+  tail call fastcc i64 @both(i64 %a)
+  ret i64 0
+}
+"""
+    assert wasm_lto_edit(ir) == .Some("$want\n$LTO_GLOBALS")
+}
+
+test "wasm lto edit extends small integers on both sides of a fastcc call and nowhere else" {
+    let ir = """
+declare fastcc i1 @above(i8 noundef range(i8 0, -1), i16 zeroext, i32, ptr nonnull align 8)
+define i1 @c_abi(i8 %a) {
+  %c = call fastcc noundef i1 @above(i8 %a, i16 zeroext 3, i32 4, ptr nonnull align 8 %p) #2
+  %d = call fastcc zeroext i8 %fp(<4 x i32> %v, i1 true)
+  %e = call i1 @host(i8 %a)
+  ret i1 %c
+}
+"""
+    let want = """
+declare fastcc zeroext i1 @above(i8 zeroext noundef range(i8 0, -1), i16 zeroext, i32, ptr nonnull align 8)
+define i1 @c_abi(i8 %a) {
+  %c = call fastcc zeroext noundef i1 @above(i8 zeroext %a, i16 zeroext 3, i32 4, ptr nonnull align 8 %p) #2
+  %d = call fastcc zeroext i8 %fp(<4 x i32> %v, i1 zeroext true)
+  %e = call i1 @host(i8 %a)
+  ret i1 %c
+}
+"""
+    assert wasm_lto_edit(ir) == .Some("$want\n")
+}
+
+test "wasm lto edit passes a tail call's later words through and drops memory attributes" {
+    let ir = """
+define fastcc { i64, i64 } @outer(i64 %a) #0 {
+  %r = tail call fastcc { i64, i64 } @inner(i64 %a)
+  ret { i64, i64 } %r
+}
+attributes #0 = { noinline nounwind memory(none) "k"="v" }
+attributes #1 = { nounwind memory(argmem: read, inaccessiblemem: none) }
+"""
+    let want = """
+define fastcc i64 @outer(i64 %a) #0 {
+  %wasm.c1.0 = tail call fastcc i64 @inner(i64 %a)
+  ret i64 %wasm.c1.0
+}
+attributes #0 = { noinline nounwind "k"="v" }
+attributes #1 = { nounwind }
+"""
+    assert wasm_lto_edit(ir) == .Some("$want\n$LTO_GLOBALS")
+}
+
+test "wasm lto edit refuses a module it cannot change on both sides" {
+    for line in [
+        "  %r = invoke fastcc i32 @f(i32 1)",
+        "  %r = musttail call fastcc { i64, i64 } @f(i32 1)",
+        "  %r = call fastcc i8 @f(i8 signext %a)",
+        "declare fastcc i8 @f(i8 signext)",
+        "@a = alias { i64, i64 } (i64), ptr @f",
+    ] {
+        assert wasm_lto_edit("define fastcc i8 @f(i8 %a) {\n$line\n}\n") is .None
+    }
+    // A type it does not take apart stays on both sides.
+    let wide = "  %r = call fastcc { i64, i64, i64, i64, i64 } @f(i32 1)\n  %s = call fastcc { i64, <2 x i64> } @g()\n"
+    assert wasm_lto_edit(wide) == .Some(wide)
+}
+
+/// Three modules whose calls cross every boundary the edit has to keep in step. `mixed` calls twice
+/// before it reads either second word, `pure` is `memory(none)` in the module that declares it, and
+/// `above` sees dirty high bits.
+priv const LTO_RUN_CALLEES: str = """
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-unknown"
+define hidden fastcc { i64, i64 } @both(i64 %a, i64 %b) #0 {
+  %low = mul i64 %a, %b
+  %high = xor i64 %a, %b
+  %r0 = insertvalue { i64, i64 } poison, i64 %low, 0
+  %r1 = insertvalue { i64, i64 } %r0, i64 %high, 1
+  ret { i64, i64 } %r1
+}
+define hidden fastcc { ptr, i32, double, i1 } @four(i32 %n) #0 {
+  %p = inttoptr i32 %n to ptr
+  %d = sitofp i32 %n to double
+  %o = trunc i32 %n to i1
+  %r0 = insertvalue { ptr, i32, double, i1 } poison, ptr %p, 0
+  %r1 = insertvalue { ptr, i32, double, i1 } %r0, i32 -7, 1
+  %r2 = insertvalue { ptr, i32, double, i1 } %r1, double %d, 2
+  %r3 = insertvalue { ptr, i32, double, i1 } %r2, i1 %o, 3
+  ret { ptr, i32, double, i1 } %r3
+}
+define hidden fastcc i1 @above(i8 %a, i8 %b) #0 {
+  %c = icmp ugt i8 %a, %b
+  ret i1 %c
+}
+attributes #0 = { noinline nounwind willreturn memory(none) }
+"""
+priv const LTO_RUN_CALLERS: str = """
+target datalayout = "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-i128:128-n32:64-S128-ni:1:10:20"
+target triple = "wasm32-unknown-unknown"
+declare hidden fastcc { i64, i64 } @both(i64, i64) #0
+declare hidden fastcc { ptr, i32, double, i1 } @four(i32) #0
+declare hidden fastcc i1 @above(i8, i8) #0
+@llvm.used = appending global [4 x ptr] [ptr @mixed, ptr @passed, ptr @fields, ptr @compare], section "llvm.metadata"
+define i64 @mixed(i64 %a, i64 %b) #1 {
+  %r = call fastcc { i64, i64 } @both(i64 %a, i64 %b)
+  %s = call fastcc { i64, i64 } @both(i64 %b, i64 5)
+  %rh = extractvalue { i64, i64 } %r, 1
+  %sh = extractvalue { i64, i64 } %s, 1
+  %d = sub i64 %rh, %sh
+  %rl = extractvalue { i64, i64 } %r, 0
+  %x = add i64 %d, %rl
+  ret i64 %x
+}
+define hidden fastcc { i64, i64 } @pass(i64 %a) #0 {
+  %r = call fastcc { i64, i64 } @both(i64 %a, i64 3)
+  ret { i64, i64 } %r
+}
+define i64 @passed(i64 %a) #2 {
+  %r = call fastcc { i64, i64 } @pass(i64 %a)
+  %h = extractvalue { i64, i64 } %r, 1
+  ret i64 %h
+}
+define double @fields(i32 %n) #3 {
+  %r = call fastcc { ptr, i32, double, i1 } @four(i32 %n)
+  %p = extractvalue { ptr, i32, double, i1 } %r, 0
+  %i = extractvalue { ptr, i32, double, i1 } %r, 1
+  %d = extractvalue { ptr, i32, double, i1 } %r, 2
+  %o = extractvalue { ptr, i32, double, i1 } %r, 3
+  %pi = ptrtoint ptr %p to i32
+  %s = add i32 %pi, %i
+  %t = select i1 %o, i32 %s, i32 0
+  %td = sitofp i32 %t to double
+  %u = fadd double %td, %d
+  ret double %u
+}
+define i32 @compare(i32 %a) #4 {
+  %n = trunc i32 %a to i8
+  %c = call fastcc i1 @above(i8 %n, i8 -56)
+  %z = zext i1 %c to i32
+  ret i32 %z
+}
+attributes #0 = { noinline nounwind willreturn memory(none) }
+attributes #1 = { "wasm-export-name"="mixed" }
+attributes #2 = { "wasm-export-name"="passed" }
+attributes #3 = { "wasm-export-name"="fields" }
+attributes #4 = { "wasm-export-name"="compare" }
+"""
+
+test "a Release wasm32 link applies the lto edit and the module computes the same results" {
+    provide { std.os.Libc } {
+        let ld = link_wasm_ld_program()
+        let cc = cc_program_for(WASM32_UNKNOWN)
+        if !run_cmd_ok([ld, "--version"]) || !run_cmd_ok([cc.clone(), "--version"]) { return }
+        let dir = scratch_work_dir("wasm-lto-run")?
+        defer { std.os.remove_all(dir) ?? () }
+        for thin in [true, false] {
+            let objects: Vec<str> = []
+            for (name, ir) in [("callees", LTO_RUN_CALLEES), ("callers", LTO_RUN_CALLERS)] {
+                let obj = "$dir/$name-$thin.o"
+                write_rsp("$dir/$name.ll", ir)?
+                let mode = if thin { "-flto=thin" } else { "-flto=full" }
+                assert run_cmd_ok([cc.clone(), "-c", "-O2", mode, "--target=wasm32-unknown-unknown", "$dir/$name.ll", "-o", obj.clone()])
+                objects.push(obj)
+            }
+            let out = "$dir/run-$thin.wasm"
+            let plan = LinkPlan {
+                objects, out_path: out.clone(), purpose: EmitPurpose.Release, target: WASM32_UNKNOWN,
+                kind: LinkKind.CDylib, knobs: LinkKnobs { lto: .Thin },
+            }
+            let _ = link_objects_with(plan, LinkInputs {}, cc)?
+            let disk = system_disk()
+            let bytes = disk_read(mut disk, out.clone())?
+            // Section 6 holds the globals: the result words, and the stack pointer when any code
+            // still uses it. Without the edit there is the stack pointer alone.
+            assert wasm_test_global_count(bytes.view_of()) >= 2
+            let script = """
+const fs = require('node:fs');
+const e = new WebAssembly.Instance(new WebAssembly.Module(fs.readFileSync(process.argv.at(-1))), {}).exports;
+const u = BigInt.asUintN.bind(null, 64);
+for (const [a, b] of [[3n, 5n], [1n << 40n, 77n], [-9n, 12345678901n]]) {
+  if (u(e.mixed(a, b)) !== u((u(a) ^ u(b)) - (u(b) ^ 5n) + a * b)) process.exit(3);
+  if (u(e.passed(a)) !== (u(a) ^ 3n)) process.exit(4);
+}
+for (const n of [0, 1, 9, 1000001]) if (e.fields(n) !== n + (n & 1 ? n - 7 : 0)) process.exit(5);
+for (const n of [0, 200, 201, 255, 456, 457, -1]) if (e.compare(n) !== ((n & 255) > 200 ? 1 : 0)) process.exit(6);
+"""
+            if run_cmd_ok(["node", "--version"]) { assert run_cmd_ok(["node", "-e", script, out]) }
+        }
+    }
+}
+
+/// The number of entries in the global section of the module `bytes`, for counts below 128.
+priv fn wasm_test_global_count(bytes: [u8]) -> u8 {
+    let at: u64 = 8
+    while at + 2 < bytes.len() {
+        let id = bytes[at]
+        let size: u64 = 0
+        let shift: u64 = 0
+        at += 1
+        while true {
+            let b = bytes[at].to_u64()
+            at += 1
+            size |= (b & 127) << shift
+            shift += 7
+            if b < 128 { break }
+        }
+        if id == 6 { return bytes[at] }
+        at += size
+    }
+    0
+}

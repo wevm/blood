@@ -121,11 +121,20 @@ fn NativeCode.exchange(mut c: NativeCode, b: NativeBody, lhs: BirPlace, rhs: Bir
 
 /// Static literals are immutable even when reached through a writable
 /// slot. Resolve from the outside in; an invalid subscript traps first.
+/// `A0` holds the handle's address and `A1` the length to keep; the glue takes the data, that
+/// length and the site, and answers the whole new handle in registers.
 fn NativeCode.cow(mut c: NativeCode, b: NativeBody, ty: u32) fails { NativeGap } {
-    if !b.sites.glue.contains(ty) { fail NativeGap.Ownership(.MissingBufferGlue) }
-    c.mov(.A2, .A1)
-    c.site(b.sites, .A3)
+    if !b.sites.glue.contains(ty) || b.frame.saved == 0 { fail NativeGap.Ownership(.MissingBufferGlue) }
+    // The last word of the 64-byte save area: callers keep live values in the words before it.
+    let handle = b.frame.saved + 56
+    c.st(.Fp, handle, .A0)
+    c.ld(.A0, .A0, 0)
+    c.site(b.sites, .A2)
     c.glue(b, ty, "buf_cow")
+    c.ld(.Ptr, .Fp, handle)
+    c.st(.Ptr, 0, if c.x86() { .Acc } else { .A0 })
+    c.st(.Ptr, 8, if c.x86() { .A2 } else { .A1 })
+    c.st(.Ptr, 16, if c.x86() { .A3 } else { .A2 })
 }
 fn NativeCode.writable(mut c: NativeCode, b: NativeBody, place: BirPlace) fails { NativeGap } {
     let ty = place_ty(b.f, place)

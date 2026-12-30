@@ -715,7 +715,9 @@ priv fn build_product_second_chance(mut product: BuildProduct, mut cs: blood.que
     product.effective = .Some(eff)
     product.rt_consts = .Some(BuildRtConsts { base, link: link_digest, defs: rt_defs })
     if eff != want_eff { return build_product_sc_miss("effective") }
-    if held.installed.reached != reached { return build_product_sc_miss("reached") }
+    // `installed` also names the packages of [[qv2_called_packages]]. Those follow from the unit
+    // bodies `eff` covers, and that link resolved every C call with them.
+    for pkg in reached { if !held.installed.reached.contains(pkg) { return build_product_sc_miss("reached") } }
     let root_key = checkout_dir_key(disk, root_dir) ?? root_dir
     product.root = root_key.clone()
     let saved = held.installed.clone()

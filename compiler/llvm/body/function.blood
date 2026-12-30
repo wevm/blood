@@ -165,13 +165,15 @@ pub fn prepare_function(mut e: Emit, mut run: FnEmit, m: BirModule) -> IrFnDef f
     // `@cold` outranks every size tier: the body stays out of line and LLVM lays its callers'
     // paths into it as unlikely. `IrFnDef.cold` writes `cold noinline` (`push_ir_fn_def`).
     let attrs: str = if f.cold { "" } else if f.inline_never || f.target_features != 0u16 { "noinline " } else { match run.inline_attr {
-        InlineAttr.Always => "alwaysinline "
+        InlineAttr.Always => if f.always_inline { "alwaysinline " } else { "alwaysinline inlinehint " }
         InlineAttr.Hint => "inlinehint "
+        // `inlinehint` beside `alwaysinline` marks a choice made here, which `--opt z` may undo;
+        // `alwaysinline` alone is the source's own `@inline(always)`.
         InlineAttr.Auto => if f.always_inline { "alwaysinline " } else if f.inline_hint { "inlinehint " } else {
             let weight: u64 = leaf_weight(f)
             let has_budget_frame: bool = budget_saves_deadline(m, mut e.memo, f)
             let small_buf: bool = run.linkage is IrLinkage.Internal && run.call_sites > 0u64 && run.call_sites <= BUF_PLACE_INLINE_MAX_CALLERS
-            if weight <= ARRAY_PLACE_INLINE_LINE && !has_budget_frame && (takes_array_place(f, m, c.abi) || (small_buf && takes_buf_place_in(f, m, e.memo.abi, c.abi))) { "alwaysinline " }
+            if weight <= ARRAY_PLACE_INLINE_LINE && !has_budget_frame && (takes_array_place(f, m, c.abi) || (small_buf && takes_buf_place_in(f, m, e.memo.abi, c.abi))) { "alwaysinline inlinehint " }
             else if weight <= INLINE_LINE && !has_budget_frame { "inlinehint " }
             else { "" }
         }

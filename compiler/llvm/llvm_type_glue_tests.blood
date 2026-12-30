@@ -1538,9 +1538,8 @@ test "non-capturing type glue emits nocapture on defs and decls including value-
             caller_ir.push("  call void @${d.sym}(ptr nonnull %p)\n")
             seen_dispose = true
         } else if want_nocap_cow.contains(d.sym) {
-            assert def_txt.contains("@${d.sym}(ptr nonnull nocapture %p, i64 %alloc_len, i64 %copy_len, ptr %site)")
-            assert decl_txt.starts_with("declare hidden nonnull ptr @${d.sym}(ptr nonnull nocapture, i64, i64, ptr) ")
-            assert !def_txt.contains("ptrtoint ptr %p ")
+            assert def_txt.contains("@${d.sym}(ptr %old_ptr, i64 %len, ptr %site)")
+            assert decl_txt.starts_with("declare hidden fastcc { ptr, i64, i64 } @${d.sym}(ptr, i64, ptr) ")
             seen_cow = seen_cow + 1u64
         }
     }
@@ -1612,16 +1611,16 @@ test "buf glue calls buf_copy_val_aligned with element ABI align instead of item
     let copy_sym = memo_fn_symbol(m, memo, 1)?
     let copy_al_sym = memo_fn_symbol(m, memo, 2)?
     let ret_32_8 = extract_ir_fn(ir, "define linkonce_odr hidden void @__blood_retain_${id_32_8}(")
-    let cow_32_8 = extract_ir_fn(ir, "define linkonce_odr hidden nonnull ptr @__blood_buf_cow_${id_32_8}(")
+    let cow_32_8 = extract_ir_fn(ir, "define linkonce_odr hidden fastcc { ptr, i64, i64 } @__blood_buf_cow_${id_32_8}(")
     let ret_32_32 = extract_ir_fn(ir, "define linkonce_odr hidden void @__blood_retain_${id_32_32}(")
-    let cow_32_32 = extract_ir_fn(ir, "define linkonce_odr hidden nonnull ptr @__blood_buf_cow_${id_32_32}(")
+    let cow_32_32 = extract_ir_fn(ir, "define linkonce_odr hidden fastcc { ptr, i64, i64 } @__blood_buf_cow_${id_32_32}(")
     let ret_64_8 = extract_ir_fn(ir, "define linkonce_odr hidden void @__blood_retain_${id_64_8}(")
     assert ret_32_8.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %len, i64 %len, i64 32, i64 8, i64 1)")
-    assert cow_32_8.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %alloc_len, i64 %copy_len, i64 32, i64 8, i64 %sitei)")
+    assert cow_32_8.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %len, i64 %len, i64 32, i64 8, i64 %sitei)")
     assert !ret_32_8.contains("i64 32, i64 32") && !cow_32_8.contains("i64 32, i64 32")
     assert !ret_32_8.contains(copy_sym) && !cow_32_8.contains(copy_sym)
     assert ret_32_32.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %len, i64 %len, i64 32, i64 32, i64 1)")
-    assert cow_32_32.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %alloc_len, i64 %copy_len, i64 32, i64 32, i64 %sitei)")
+    assert cow_32_32.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %len, i64 %len, i64 32, i64 32, i64 %sitei)")
     assert !ret_32_32.contains(copy_sym) && !cow_32_32.contains(copy_sym)
     assert ret_64_8.contains("call fastcc { i64, i64, i64 } ${copy_al_sym}(i64 %oi, i64 %len, i64 %len, i64 64, i64 8, i64 1)")
     assert !ret_64_8.contains("i64 64, i64 64") && !ret_64_8.contains(copy_sym)
@@ -1831,7 +1830,7 @@ test "composite type glue propagates nocapture strictly and cell disposers carry
             caller_ir.push("  call void @${d.sym}(ptr %p)\n")
             seen_cell_disp = true
         } else if d.sym == cow_u64_sym {
-            assert def_txt.contains("@${d.sym}(ptr nonnull nocapture %p, i64 %alloc_len, i64 %copy_len, ptr %site)")
+            assert def_txt.contains("@${d.sym}(ptr %old_ptr, i64 %len, ptr %site)")
             seen_cow_u64 = true
         } else if want_plain.contains(d.sym) {
             assert !def_txt.contains("nocapture")
@@ -2477,8 +2476,7 @@ test "buf retain detaches static recursive-cell buffers and leaves non-cell stat
 
 /// On 32-bit targets (`PtrWidth.B32`), `__blood_retain_<str>` preserves the upper 32 bits of
 /// `%rw0` (SSO bytes `4..8`) in field 1 when repacking `str_clone_val`'s return words, and
-/// `__blood_retain_<buf>` / `__blood_buf_cow_<buf>` zero the 4-byte padding at `%p` before
-/// storing the handle. Both B64 (`x86_64`) and B32 (`wasm32`) omit `ptrtoint ptr %p`, mark
+/// `__blood_retain_<buf>` zeroes the 4-byte padding at `%p` before storing the handle. Both B64 (`x86_64`) and B32 (`wasm32`) omit `ptrtoint ptr %p`, mark
 /// `%p` `nocapture`, and compile under `clang-23`.
 test "by-value str and buf glue handles B32 SSO upper bits and padding zeroing under clang-23" {
     let m = rtcell_glue_module()
@@ -2506,14 +2504,14 @@ test "by-value str and buf glue handles B32 SSO upper bits and padding zeroing u
     assert sdrp32.contains("(ptr nonnull nocapture %p)") && sdrp32.contains("(i64 %di, i64 %cap)")
     for bid in [id_buf32, id_bstr32] {
         let bret32 = extract_ir_fn(ir32, "define linkonce_odr hidden void @__blood_retain_${bid}(")
-        let bcow32 = extract_ir_fn(ir32, "define linkonce_odr hidden nonnull ptr @__blood_buf_cow_${bid}(")
+        let bcow32 = extract_ir_fn(ir32, "define linkonce_odr hidden fastcc { ptr, i64, i64 } @__blood_buf_cow_${bid}(")
         assert bret32.contains("(ptr nonnull nocapture %p)")
             && bret32.contains("  store { ptr, i32, i64, i64 } zeroinitializer, ptr %p, align 8\n")
             && bret32.contains("  %nh1 = insertvalue { ptr, i32, i64, i64 } %nh0, i32 0, 1\n")
             && bret32.contains("  store { ptr, i32, i64, i64 } %nh3, ptr %p, align 8\n")
-        assert bcow32.contains("(ptr nonnull nocapture %p, i64 %alloc_len, i64 %copy_len, ptr %site)")
-            && bcow32.contains("  %nh1 = insertvalue { ptr, i32, i64, i64 } %nh0, i32 0, 1\n")
-            && bcow32.contains("  store { ptr, i32, i64, i64 } %nh3, ptr %p, align 8\n")
+        // The copy-on-write glue touches no handle in memory: its caller stores what it answers.
+        assert bcow32.contains("(ptr %old_ptr, i64 %len, ptr %site)")
+            && bcow32.contains("  ret { ptr, i64, i64 } %nh2") && !bcow32.contains("  store ")
     }
 
     let memo64 = emit_memo(m)
@@ -2730,7 +2728,7 @@ test "buf glue fails closed when the element has an unresolved nominal or type r
 }
 
 /// __blood_retain_<buf> and __blood_buf_cow_<buf> bound their element-retain loop by %nl
-/// (the kept count reported by buf_copy_val_aligned), never raw %len / %copy_len, so a
+/// (the kept count reported by buf_copy_val_aligned), never raw %len, so a
 /// clamped copy cannot retain uninitialized slots.
 test "buf retain and cow element loops are bounded by the kept count, not len or copy_len" {
     let m = empty_module()
@@ -2757,15 +2755,15 @@ test "buf retain and cow element loops are bounded by the kept count, not len or
     glue_body.push("define void @__blood_retain_0(ptr nonnull %p) #0 {\n  call void @c_elem_retain(ptr %p)\n  ret void\n}\n")
     glue_body.push("define void @__blood_drop_0(ptr nonnull %p) #0 {\n  ret void\n}\n")
     glue_body.push("define void @call_retain(ptr %p) #0 {\n  call void @__blood_retain_1(ptr nonnull %p)\n  ret void\n}\n")
-    glue_body.push("define ptr @call_cow(ptr %p, i64 %al, i64 %cl) #0 {\n  %r = call ptr @__blood_buf_cow_1(ptr %p, i64 %al, i64 %cl, ptr null)\n  ret ptr %r\n}\n")
+    glue_body.push(cow_c_caller("call_cow", "__blood_buf_cow_1"))
     glue_body.push("attributes #0 = { nounwind }\nattributes #1 = { cold noreturn nounwind }\n")
 
     let buf_ret = extract_ir_fn(glue_body, "define linkonce_odr hidden void @__blood_retain_1(")
-    let buf_cow = extract_ir_fn(glue_body, "define linkonce_odr hidden nonnull ptr @__blood_buf_cow_1(")
+    let buf_cow = extract_ir_fn(glue_body, "define linkonce_odr hidden fastcc { ptr, i64, i64 } @__blood_buf_cow_1(")
     assert buf_ret.contains("%rcmp = icmp ult i64 %ri, %nl")
     assert buf_cow.contains("%rcmp = icmp ult i64 %ri, %nl")
     assert !buf_ret.contains("icmp ult i64 %ri, %len") && !buf_ret.contains("icmp ult i64 %ri, %copy_len")
-    assert !buf_cow.contains("icmp ult i64 %ri, %len") && !buf_cow.contains("icmp ult i64 %ri, %copy_len")
+    assert !buf_cow.contains("icmp ult i64 %ri, %len")
 
     if std.os.target_os() != 2u8 {
         provide { std.os.Libc } {
@@ -2776,7 +2774,7 @@ test "buf retain and cow element loops are bounded by the kept count, not len or
             let drv: str = "#include <stdint.h>\n#include <stdlib.h>\n#include <string.h>\n"
             drv.push("typedef struct { void *p; uint64_t len; uint64_t cap; } H;\n")
             drv.push("typedef struct { void *data; uint64_t len; uint64_t cap; } BufOut;\n")
-            drv.push("extern void call_retain(H *);\nextern void *call_cow(H *, uint64_t, uint64_t);\n")
+            drv.push("extern void call_retain(H *);\nextern void *call_cow(H *, uint64_t);\n")
             drv.push("static void *g_dst_buf;\nstatic uint64_t g_kept, g_cap;\n")
             drv.push("static int elem_retain_calls;\nstatic uintptr_t elem_retain_offsets[8];\n")
             drv.push("static _Alignas(8) unsigned char elem_storage[6 * 24];\n")
@@ -2807,13 +2805,13 @@ test "buf retain and cow element loops are bounded by the kept count, not len or
             drv.push("  H c0 = { old_storage, 3, 4 };\n")
             drv.push("  g_kept = 0; g_cap = 4;\n")
             drv.push("  elem_retain_calls = 0;\n")
-            drv.push("  (void)call_cow(&c0, 3, 3);\n")
+            drv.push("  (void)call_cow(&c0, 3);\n")
             drv.push("  if (elem_retain_calls != 0) return 6;\n")
             drv.push("  if (c0.p != g_dst_buf || c0.len != 0 || c0.cap != 4) return 7;\n")
             drv.push("  H c1 = { old_storage, 5, 8 };\n")
             drv.push("  g_kept = 2; g_cap = 4;\n")
             drv.push("  elem_retain_calls = 0;\n")
-            drv.push("  (void)call_cow(&c1, 5, 5);\n")
+            drv.push("  (void)call_cow(&c1, 5);\n")
             drv.push("  if (elem_retain_calls != 2) return 8;\n")
             drv.push("  if (c1.p != g_dst_buf || c1.len != 2 || c1.cap != 4) return 9;\n")
             drv.push("  if (elem_retain_offsets[0] != 0 || elem_retain_offsets[1] != 24) return 10;\n")
@@ -4795,9 +4793,9 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
     let ir32 = ""
     push_glue_text(mut ir32, defs32)
     let bstr_ret32 = extract_ir_fn(ir32, "define linkonce_odr hidden void @__blood_retain_${tags32[1]}(")
-    let bstr_cow32 = extract_ir_fn(ir32, "define linkonce_odr hidden nonnull ptr @__blood_buf_cow_${tags32[1]}(")
+    let bstr_cow32 = extract_ir_fn(ir32, "define linkonce_odr hidden fastcc { ptr, i64, i64 } @__blood_buf_cow_${tags32[1]}(")
     let btree_ret32 = extract_ir_fn(ir32, "define linkonce_odr hidden void @__blood_retain_${tags32[3]}(")
-    let btree_cow32 = extract_ir_fn(ir32, "define linkonce_odr hidden nonnull ptr @__blood_buf_cow_${tags32[3]}(")
+    let btree_cow32 = extract_ir_fn(ir32, "define linkonce_odr hidden fastcc { ptr, i64, i64 } @__blood_buf_cow_${tags32[3]}(")
     let box_ret32 = extract_ir_fn(ir32, "define linkonce_odr hidden void @__blood_retain_${tags32[5]}(")
     assert !bstr_ret32.contains("@__blood_schedule_clone") && !bstr_cow32.contains("@__blood_schedule_clone")
     assert btree_ret32.contains("call void @__blood_schedule_clone(ptr nonnull %rep, ptr nonnull @__blood_retain_${tags32[4]})")
@@ -4860,7 +4858,7 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
         push_glue_text(mut glue_ir, defs)
         glue_ir.push("define void @call_retain_tree(ptr %p) #0 {\n  call void @__blood_retain_${tags[4]}(ptr nonnull %p)\n  ret void\n}\n")
         glue_ir.push("define void @call_drop_tree(ptr %p) #0 {\n  call void @__blood_drop_${tags[4]}(ptr nonnull %p)\n  ret void\n}\n")
-        glue_ir.push("define ptr @call_cow_buf_tree(ptr %p, i64 %al, i64 %cl) #0 {\n  %r = call nonnull ptr @__blood_buf_cow_${tags[3]}(ptr nonnull %p, i64 %al, i64 %cl, ptr null)\n  ret ptr %r\n}\n")
+        glue_ir.push(cow_c_caller("call_cow_buf_tree", "__blood_buf_cow_${tags[3]}"))
         glue_ir.push("define void @call_drop_buf_tree(ptr %p) #0 {\n  call void @__blood_drop_${tags[3]}(ptr nonnull %p)\n  ret void\n}\n")
         glue_ir.push("define void @call_retain_box(ptr %p) #0 {\n  call void @__blood_retain_${tags[5]}(ptr nonnull %p)\n  ret void\n}\n")
         glue_ir.push("define void @call_drop_box(ptr %p) #0 {\n  call void @__blood_drop_${tags[5]}(ptr nonnull %p)\n  ret void\n}\n")
@@ -4935,7 +4933,7 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             drv.push("_Static_assert(sizeof(BoxList) == 24, \"BoxList size\");\n")
             drv.push("extern void call_retain_tree(Tree *p);\n")
             drv.push("extern void call_drop_tree(Tree *p);\n")
-            drv.push("extern void *call_cow_buf_tree(BufH *p, uint64_t al, uint64_t cl);\n")
+            drv.push("extern void *call_cow_buf_tree(BufH *p, uint64_t len);\n")
             drv.push("extern void call_drop_buf_tree(BufH *p);\n")
             drv.push("extern void call_retain_box(uintptr_t *p);\n")
             drv.push("extern void call_drop_box(uintptr_t *p);\n")
@@ -5024,8 +5022,8 @@ test "cyclic owned buf and Box retain and COW clone 200k-deep trees iteratively 
             drv.push("  if (ccur->tag != 0 || ccur->val != 777777ULL) return 6;\n")
             drv.push("  if (ocur->val != (777777ULL ^ 0x5555AAAA5555AAAAULL)) return 7;\n")
             drv.push("  BufH cow_h = cloned.kids;\n")
-            drv.push("  void *cow_items = call_cow_buf_tree(&cow_h, 2ULL, 1ULL);\n")
-            drv.push("  if (!cow_items || cow_items != cow_h.p || cow_h.p == cloned.kids.p || cow_h.len != 1ULL || cow_h.cap != 2ULL) return 8;\n")
+            drv.push("  void *cow_items = call_cow_buf_tree(&cow_h, 1ULL);\n")
+            drv.push("  if (!cow_items || cow_items != cow_h.p || cow_h.p == cloned.kids.p || cow_h.len != 1ULL || cow_h.cap != 1ULL) return 8;\n")
             drv.push("  if (live_blocks != (int64_t)(3ULL * DEPTH)) return 9;\n")
             drv.push("  call_drop_buf_tree(&cow_h);\n")
             drv.push("  if (live_blocks != (int64_t)(2ULL * DEPTH)) return 10;\n")

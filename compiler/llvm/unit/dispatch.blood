@@ -108,8 +108,10 @@ priv fn dispatch_reach(f: BirFunction, at: u32) -> Vec<bool> {
     seen
 }
 
-/// The plan for the switch in block `at`, or `None` when its loop is not a dispatch loop.
-priv fn dispatch_plan(f: BirFunction, preds: DispatchPreds, at: u32) -> Option<DispatchPlan> {
+/// The plan for the switch in block `at`, or `None` when its loop is not a dispatch loop. An arm
+/// tail that may not be copied is no join: it jumps to the header like any arm, so it gets one jump
+/// for the arms that share it, and the others keep theirs.
+priv fn dispatch_plan(f: BirFunction, own: FnOwnership, types: Vec<BirTypeNode>, preds: DispatchPreds, at: u32) -> Option<DispatchPlan> {
     let .Some(path) = dispatch_path(f, preds, at) else { return .None }
     let header = path[0]
     let nb = f.blocks.len()
@@ -125,7 +127,8 @@ priv fn dispatch_plan(f: BirFunction, preds: DispatchPreds, at: u32) -> Option<D
             if !in_loop[b] || on_path[b] || joins[b] != DISPATCH_NO_BLOCK || preds.count[b] < 2 { continue }
             if f.blocks[b].insts.len() > DISPATCH_MAX_JOIN { continue }
             let .Jump { target } = f.blocks[b].term else { continue }
-            if target == header || joins[target.to_u64()] != DISPATCH_NO_BLOCK { joins[b] = target; grew = true }
+            if target != header && joins[target.to_u64()] == DISPATCH_NO_BLOCK { continue }
+            if dispatch_join_copies(f, own, types, b) { joins[b] = target; grew = true }
         }
     }
     let sources: Vec<u32> = []
@@ -172,9 +175,42 @@ priv fn dispatch_push_defs(inst: BirInst, mut out: Vec<u32>) {
     for d in [d0, d1, o0, o1] { if d is .Some(r) && !out.contains(r) { out.push(r) } }
 }
 
+/// Whether block `b` holds only ops and ownership rows a copy may repeat, and no owned register dies
+/// on an edge into it.
+priv fn dispatch_block_copies(f: BirFunction, own: FnOwnership, types: Vec<BirTypeNode>, b: u64) -> bool {
+    for inst in f.blocks[b].insts {
+        if !dispatch_op_copies(inst.op) || !dispatch_own_copies(inst.ownership) { return false }
+    }
+    for r in own.blocks[b].dead_on_entry { if !dispatch_reg_is_scalar(f, types, r) { return false } }
+    true
+}
+
+/// Appends every register instruction `i` of block `b` reads or ends to `out`.
+priv fn dispatch_push_reads(f: BirFunction, own: FnOwnership, b: u64, i: u64, mut out: Vec<u32>) {
+    op_push_reads(f.blocks[b].insts[i].op, mut out)
+    BirIds.push_reads(f.blocks[b].insts[i].ownership, mut out)
+    for r in own.blocks[b].insts[i].dead_uses { out.push(r) }
+    for r in own.blocks[b].insts[i].single_use_dead { out.push(r) }
+}
+
+/// Whether the shared arm tail `b` may be copied onto each arm that jumps to it. A register it reads
+/// from outside has one definition, which reaches every copy too, but only a scalar has no owner
+/// that a second copy could end again.
+priv fn dispatch_join_copies(f: BirFunction, own: FnOwnership, types: Vec<BirTypeNode>, b: u64) -> bool {
+    if !dispatch_block_copies(f, own, types, b) { return false }
+    let defs: Vec<u32> = []
+    let reads: Vec<u32> = []
+    for i in 0..f.blocks[b].insts.len() {
+        dispatch_push_defs(f.blocks[b].insts[i], mut defs)
+        dispatch_push_reads(f, own, b, i, mut reads)
+    }
+    for r in reads { if !defs.contains(r) && !dispatch_reg_is_scalar(f, types, r) { return false } }
+    true
+}
+
 /// The registers the copied blocks define, or `None` when a copy could change behaviour: an op or
-/// ownership row that may not repeat, a register that crosses the copied blocks' boundary, or an
-/// owned register that dies on an edge into or out of them.
+/// ownership row that may not repeat, a register that leaves the copied blocks, one that enters them
+/// and is no scalar, or an owned register that dies on an edge into or out of them.
 priv fn dispatch_copied_regs(f: BirFunction, own: FnOwnership, types: Vec<BirTypeNode>, plan: DispatchPlan) -> Option<Vec<u32>> {
     let nb = f.blocks.len()
     let copied: Vec<bool> = [j != DISPATCH_NO_BLOCK for j in plan.joins]
@@ -182,10 +218,8 @@ priv fn dispatch_copied_regs(f: BirFunction, own: FnOwnership, types: Vec<BirTyp
     let defs: Vec<u32> = []
     for b in 0..nb {
         if !copied[b] { continue }
-        for inst in f.blocks[b].insts {
-            if !dispatch_op_copies(inst.op) || !dispatch_own_copies(inst.ownership) { return .None }
-            dispatch_push_defs(inst, mut defs)
-        }
+        if !dispatch_block_copies(f, own, types, b) { return .None }
+        for inst in f.blocks[b].insts { dispatch_push_defs(inst, mut defs) }
     }
     let is_def: Vec<bool> = Vec.filled(f.reg_types.len(), false)
     for r in defs { is_def[r.to_u64()] = true }
@@ -194,13 +228,9 @@ priv fn dispatch_copied_regs(f: BirFunction, own: FnOwnership, types: Vec<BirTyp
         named.clear()
         for i in 0..f.blocks[b].insts.len() {
             let inst = f.blocks[b].insts[i]
-            let io = own.blocks[b].insts[i]
             // A `setjmp` may return into any block, so keep the body as it is.
             if inst.op is .UnwindBegin { return .None }
-            op_push_reads(inst.op, mut named)
-            BirIds.push_reads(inst.ownership, mut named)
-            for r in io.dead_uses { named.push(r) }
-            for r in io.single_use_dead { named.push(r) }
+            dispatch_push_reads(f, own, b, i, mut named)
             if !copied[b] {
                 let (d0, d1) = op_defs(inst.op)
                 if d0 is .Some(r) { named.push(r) }
@@ -208,9 +238,12 @@ priv fn dispatch_copied_regs(f: BirFunction, own: FnOwnership, types: Vec<BirTyp
             }
         }
         BirIds.push_reads(f.blocks[b].term, mut named)
-        for r in named { if is_def[r.to_u64()] != copied[b] { return .None } }
+        for r in named {
+            if is_def[r.to_u64()] == copied[b] { continue }
+            if !copied[b] || !dispatch_reg_is_scalar(f, types, r) { return .None }
+        }
         for r in own.blocks[b].dead_on_entry {
-            if (copied[b] || is_def[r.to_u64()]) && !dispatch_reg_is_scalar(f, types, r) { return .None }
+            if is_def[r.to_u64()] && !dispatch_reg_is_scalar(f, types, r) { return .None }
         }
     }
     .Some(defs)
@@ -363,7 +396,7 @@ pub fn thread_dispatch(mut f: BirFunction, types: Vec<BirTypeNode>) -> Option<Th
     for b in 0..f.blocks.len() {
         let .Switch { discr_ty: .U8, cases, .. } = f.blocks[b].term else { continue }
         if cases.len() <= most || f.blocks[b].insts.len() == 0 { continue }
-        if dispatch_plan(f, preds, b.to_u32()) is .Some(plan) {
+        if dispatch_plan(f, own, types, preds, b.to_u32()) is .Some(plan) {
             at = b.to_u32()
             most = cases.len()
             chosen = .Some(plan)

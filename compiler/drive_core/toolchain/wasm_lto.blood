@@ -1,0 +1,448 @@
+/// Give Blood's own functions a cheaper WebAssembly calling convention, after LTO.
+///
+/// LLVM's `wasm32` backend lowers two parts of a `fastcc` call badly. A function that returns
+/// `{ i64, i64 }` writes both words through a stack slot its caller reserves. A small integer
+/// parameter or result carries no promise about its high bits, so each reader masks it again.
+///
+/// A Release link therefore runs `wasm-ld --save-temps`, edits each optimized module as text and
+/// runs code generation once more. The edit cannot run before LTO: the optimizer would move the
+/// loads that read a second word back, and `wasm-ld` cannot resolve a bitcode reference to a
+/// global that only module assembly defines. It changes `fastcc` alone, which never leaves the
+/// linked bitcode, so the C ABI, imports and exports stay as they are.
+///
+/// Every module must take the same edit, so one line [[wasm_lto_edit]] cannot read, or a failure
+/// of any tool, keeps the module the first link wrote.
+namespace blood.drive_core;
+
+/// The most fields a returned aggregate may hold: the first is the function's result, the others
+/// travel in the WebAssembly globals [[WASM_RESULT_GLOBAL]]`1` to `3`.
+priv const WASM_RESULT_FIELDS_MAX: u64 = 4
+
+/// Name prefix of the `i64` WebAssembly globals that carry a returned aggregate's later fields.
+/// Each instance, and so each thread, owns its own.
+priv const WASM_RESULT_GLOBAL: str = "__blood_wasm_result"
+
+/// The byte ranges of one `fastcc` header or call: attributes, result type, callee and arguments.
+@derive(Copy)
+priv struct FastccSpan {
+    /// First byte after `fastcc `.
+    attrs: u64
+    /// Result type, `ty..ty_end`.
+    ty: u64
+    ty_end: u64
+    /// Argument list, between the parentheses.
+    args: u64
+    args_end: u64
+}
+
+/// The offset of the bracket that closes the one at `open`, or `to` when none does. Skips `"..."`.
+priv fn wasm_ir_close(ir: str, open: u64, to: u64) -> u64 {
+    let depth: u64 = 0
+    let quoted = false
+    for i in open..to {
+        let c = ir.byte(i)
+        if c == '"' { quoted = !quoted }
+        if quoted { continue }
+        if c == '(' || c == '[' || c == '{' || c == '<' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' || c == '>' {
+            if depth <= 1 { break i }
+            depth -= 1
+        }
+    } else { to }
+}
+
+/// The end of the word at `at`: the next space outside brackets and quotes, or `to`.
+priv fn wasm_ir_word_end(ir: str, at: u64, to: u64) -> u64 {
+    let i = at
+    while i < to {
+        let c = ir.byte(i)
+        if c == ' ' || c == ',' { return i }
+        if c == '(' || c == '[' || c == '{' || c == '<' {
+            i = wasm_ir_close(ir, i, to)
+            if i >= to { return to }
+        } else if c == '"' {
+            i = std.text.find_byte_in(ir, i + 1, to, '"')
+            if i >= to { return to }
+        }
+        i += 1
+    }
+    to
+}
+
+/// Whether the word at `at` starts a type rather than an attribute.
+priv fn wasm_ir_is_type(ir: str, at: u64, to: u64) -> bool {
+    if at >= to { return false }
+    let c = ir.byte(at)
+    if c == '{' || c == '[' || c == '<' || c == '%' { return true }
+    if c == 'i' && at + 1 < to { return std.text.is_ascii_digit(ir.byte(at + 1)) }
+    let word: view str = ir[at..wasm_ir_word_end(ir, at, to)]
+    word == "ptr" || word == "void" || word == "double" || word == "float" || word == "half"
+}
+
+/// Read what follows `fastcc ` at `at`, or `.None` when it is not
+/// `[attributes] type @callee(arguments)`.
+priv fn wasm_fastcc_span(ir: str, at: u64, to: u64) -> Option<FastccSpan> {
+    let ty = at
+    while ty < to && !wasm_ir_is_type(ir, ty, to) { ty = wasm_ir_word_end(ir, ty, to) + 1 }
+    if ty >= to { return .None }
+    let ty_end = wasm_ir_word_end(ir, ty, to)
+    let callee = ty_end + 1
+    if callee >= to || (ir.byte(callee) != '@' && ir.byte(callee) != '%') { return .None }
+    let open = callee + 1
+    if open < to && ir.byte(open) == '"' { open = std.text.find_byte_in(ir, open + 1, to, '"') + 1 }
+    open = std.text.find_byte_in(ir, open, to, '(')
+    let args_end = wasm_ir_close(ir, open, to)
+    if args_end >= to { return .None }
+    .Some(FastccSpan { attrs: at, ty, ty_end, args: open + 1, args_end })
+}
+
+/// The field types of an aggregate result this edit takes apart, or `.None` for a type it leaves
+/// alone. The answer depends on the type alone, so a call and its callee always agree.
+priv fn wasm_result_fields(ty: str) -> Option<Vec<str>> {
+    if !ty.starts_with("{ ") || !ty.ends_with(" }") { return .None }
+    let out: Vec<str> = []
+    let at: u64 = 2
+    let end = ty.len() - 2
+    while at < end {
+        let stop = wasm_ir_word_end(ty, at, end)
+        let field: view str = ty[at..stop]
+        let known = field == "i64" || field == "i32" || field == "i16" || field == "i8" || field == "i1"
+            || field == "ptr" || field == "double"
+        if !known { return .None }
+        out.push(field.to_owned())
+        at = stop + 2
+    }
+    if out.len() < 2 || out.len() > WASM_RESULT_FIELDS_MAX { return .None }
+    .Some(move out)
+}
+
+/// Whether `ty` is an integer narrower than a WebAssembly value.
+priv fn wasm_is_small_int(ty: str) -> bool { ty == "i1" || ty == "i8" || ty == "i16" }
+
+/// Whether the attribute list `part` holds the word `zeroext`.
+priv fn wasm_has_zeroext(part: str) -> bool {
+    let at: u64 = 0
+    while at < part.len() {
+        let end = wasm_ir_word_end(part, at, part.len())
+        if std.text.matches_at(part, at, "zeroext") && end == at + 7 { return true }
+        at = end + 1
+    }
+    false
+}
+
+/// Append `ir[args..args_end]` with `zeroext` on each small integer.
+priv fn wasm_push_args(ir: str, s: FastccSpan, mut out: std.text.Builder) {
+    let at = s.args
+    while at < s.args_end {
+        let ty_end = wasm_ir_word_end(ir, at, s.args_end)
+        let end = ty_end
+        while end < s.args_end && ir.byte(end) != ',' { end = wasm_ir_word_end(ir, end + 1, s.args_end) }
+        out.push_str(ir[at..ty_end])
+        let small = wasm_is_small_int(ir[at..ty_end])
+        if small && !wasm_has_zeroext(ir[ty_end..end]) { out.push_str(" zeroext") }
+        out.push_str(ir[ty_end..end])
+        if end < s.args_end { out.push_str(", ") }
+        at = end + 2
+    }
+}
+
+/// Append a `fastcc` header or call from `from` to `to`, returning `result` instead of its type.
+priv fn wasm_push_fastcc(ir: str, from: u64, to: u64, s: FastccSpan, result: str, mut out: std.text.Builder) {
+    out.push_str(ir[from..s.attrs])
+    if wasm_is_small_int(result) && !wasm_has_zeroext(ir[s.attrs..s.ty]) { out.push_str("zeroext ") }
+    out.push_str(ir[s.attrs..s.ty])
+    out.push_str(result)
+    out.push_str(ir[s.ty_end..s.args])
+    wasm_push_args(ir, s, mut out)
+    out.push_str(ir[s.args_end..to])
+}
+
+/// Append the call that spans `from..to` and names its aggregate `ir[name..name_end]`: the call
+/// answers field 0, and each later field is read back from its global before anything can write it.
+priv fn wasm_push_result_call(
+    ir: str, from: u64, to: u64, s: FastccSpan, fields: Vec<str>, name: str, n: u64,
+    mut out: std.text.Builder,
+) {
+    let ty: view str = ir[s.ty..s.ty_end]
+    out.push_str("  %wasm.c$n.0 = ")
+    wasm_push_fastcc(ir, from, to, s, fields[0], mut out)
+    out.push_str("\n")
+    for k in 1..fields.len() {
+        let field: view str = fields[k]
+        let raw = if field == "i64" { "c" } else { "g" }
+        out.push_str("  %wasm.$raw$n.$k = load volatile i64, ptr addrspace(1) @$WASM_RESULT_GLOBAL$k\n")
+        if field == "i64" { continue }
+        let op = if field == "ptr" { "inttoptr" } else if field == "double" { "bitcast" } else { "trunc" }
+        out.push_str("  %wasm.c$n.$k = $op i64 %wasm.g$n.$k to $field\n")
+    }
+    let last = fields.len() - 1
+    for k in 0..fields.len() {
+        let dst = "%wasm.i$n.$k"
+        if k == last { dst = "$name" }
+        let src = if k == 0 { "poison" } else { "%wasm.i$n.${k - 1}" }
+        out.push_str("  $dst = insertvalue $ty $src, ${fields[k]} %wasm.c$n.$k, $k\n")
+    }
+}
+
+/// Append a `ret` of `value`: the later fields go to their globals, then field 0 is returned.
+/// `tail` is the instruction's metadata.
+priv fn wasm_push_result_ret(ty: str, value: str, tail: str, fields: Vec<str>, n: u64, mut out: std.text.Builder) {
+    out.push_str("  %wasm.r$n.0 = extractvalue $ty $value, 0\n")
+    for k in 1..fields.len() {
+        let field: view str = fields[k]
+        out.push_str("  %wasm.r$n.$k = extractvalue $ty $value, $k\n")
+        let word = if field == "i64" { "r" } else { "w" }
+        if field != "i64" {
+            let op = if field == "ptr" { "ptrtoint" } else if field == "double" { "bitcast" } else { "zext" }
+            out.push_str("  %wasm.w$n.$k = $op $field %wasm.r$n.$k to i64\n")
+        }
+        out.push_str("  store volatile i64 %wasm.$word$n.$k, ptr addrspace(1) @$WASM_RESULT_GLOBAL$k\n")
+    }
+    out.push_str("  ret ${fields[0]} %wasm.r$n.0$tail\n")
+}
+
+/// The first byte after `%name = ` when the instruction at `at` names its result, else `at`.
+priv fn wasm_ir_after_name(ir: str, at: u64, to: u64) -> u64 {
+    if at >= to || ir.byte(at) != '%' { return at }
+    let end = wasm_ir_word_end(ir, at, to)
+    if std.text.matches_at(ir, end, " = ") { end + 3 } else { at }
+}
+
+/// The first byte after `fastcc ` when the line `at..to` defines, declares or calls a `fastcc`
+/// function. `op` is where the line's own instruction starts.
+priv fn wasm_fastcc_at(ir: str, at: u64, op: u64, to: u64) -> Option<u64> {
+    let header = std.text.matches_at(ir, at, "define ") || std.text.matches_at(ir, at, "declare ")
+    let call = std.text.matches_at(ir, op, "call ") || std.text.matches_at(ir, op, "tail call ")
+        || std.text.matches_at(ir, op, "musttail call ") || std.text.matches_at(ir, op, "notail call ")
+        || std.text.matches_at(ir, op, "invoke ")
+    if !header && !call { return .None }
+    let open = std.text.find_byte_in(ir, op, to, '(')
+    let .Some(cc) = std.text.find_sub_in(ir, op, open, " fastcc ") else { return .None }
+    .Some(cc + 8)
+}
+
+/// Append an `attributes #N = { ... }` line without its `memory(...)`: a function that returns
+/// through a global writes memory, and so does each function that calls it. LLVM restores the
+/// attributes of its intrinsics when it reads the module.
+priv fn wasm_push_attributes(ir: str, at: u64, to: u64, mut out: std.text.Builder) {
+    let .Some(cut) = std.text.find_sub_in(ir, at, to, " memory(") else {
+        out.push_str(ir[at..to])
+        return
+    }
+    out.push_str(ir[at..cut])
+    out.push_str(ir[wasm_ir_word_end(ir, cut + 1, to)..to])
+}
+
+/// Return the LLVM IR text `ir`, already optimized, with the cheaper `fastcc` convention this file
+/// describes, or `.None` when a line has a shape the edit does not know.
+priv fn wasm_lto_edit(ir: str) -> Option<str> {
+    let out = std.text.Builder.new()
+    out.reserve(ir.len() + ir.len() / 8)
+    let result: Vec<str> = []
+    let n: u64 = 0
+    let at: u64 = 0
+    while at < ir.len() {
+        let eol = std.text.find_byte_in(ir, at, ir.len(), '\n')
+        let next = eol + 1
+        let body = if std.text.matches_at(ir, at, "  ") { at + 2 } else { at }
+        let op = wasm_ir_after_name(ir, body, eol)
+        if std.text.matches_at(ir, at, "define ") { result = [] }
+        if std.text.matches_at(ir, at, "attributes #") {
+            wasm_push_attributes(ir, at, eol, mut out)
+        } else if std.text.matches_at(ir, at, "@") && std.text.find_sub_in(ir, at, eol, " alias {") is .Some(_) {
+            // An alias spells its target's type, which the edit would leave stale.
+            return .None
+        } else if wasm_fastcc_at(ir, at, op, eol) is .Some(cc) {
+            let .Some(s) = wasm_fastcc_span(ir, cc, eol) else { return .None }
+            // Blood writes neither; a `signext` on one side alone would disagree with the other.
+            if std.text.matches_at(ir, op, "invoke ") || std.text.find_sub_in(ir, at, eol, " signext") is .Some(_) { return .None }
+            let ty = ir[s.ty..s.ty_end].clone()
+            if wasm_result_fields(ty) is .Some(fields) {
+                if std.text.matches_at(ir, at, "define ") { result = fields.clone() }
+                let name: str = if op > body { ir[body..op - 3].clone() } else { "" }
+                let ret = "  ret $ty $name"
+                let ret_end = next + ret.len()
+                if name == "" {
+                    wasm_push_fastcc(ir, at, eol, s, fields[0], mut out)
+                } else if result.len() > 0 && std.text.matches_at(ir, next, ret)
+                    && (ret_end >= ir.len() || ir.byte(ret_end) == '\n' || ir.byte(ret_end) == ',')
+                {
+                    // The callee left the later fields where this function's caller reads them.
+                    out.push_str("  %wasm.c$n.0 = ")
+                    wasm_push_fastcc(ir, op, eol, s, fields[0], mut out)
+                    let ret_eol = std.text.find_byte_in(ir, ret_end, ir.len(), '\n')
+                    out.push_str("\n  ret ${fields[0]} %wasm.c$n.0")
+                    out.push_str(ir[ret_end..ret_eol])
+                    next = ret_eol + 1
+                } else {
+                    if std.text.matches_at(ir, op, "musttail ") { return .None }
+                    wasm_push_result_call(ir, op, eol, s, fields, name, n, mut out)
+                    n += 1
+                    at = next
+                    continue
+                }
+                n += 1
+            } else {
+                wasm_push_fastcc(ir, at, eol, s, ty, mut out)
+            }
+        } else if result.len() > 0 && std.text.matches_at(ir, body, "ret ") {
+            let ty_end = wasm_ir_word_end(ir, body + 4, eol)
+            let value_end = wasm_ir_word_end(ir, ty_end + 1, eol)
+            if value_end <= ty_end + 1 { return .None }
+            wasm_push_result_ret(
+                ir[body + 4..ty_end], ir[ty_end + 1..value_end], ir[value_end..eol], result, n, mut out,
+            )
+            n += 1
+            at = next
+            continue
+        } else {
+            out.push_str(ir[at..eol])
+        }
+        out.push_str("\n")
+        at = next
+    }
+    if n > 0 {
+        for k in 1..WASM_RESULT_FIELDS_MAX {
+            out.push_str("@$WASM_RESULT_GLOBAL$k = external hidden addrspace(1) global i64\n")
+        }
+    }
+    .Some(std.text.Builder.finish(move out))
+}
+
+/// LLVM IR that defines the globals [[wasm_lto_edit]] refers to. Only module assembly can define a
+/// WebAssembly global.
+priv fn wasm_result_globals_ir(triple: str) -> str {
+    let out = "target triple = \"$triple\"\n"
+    for k in 1..WASM_RESULT_FIELDS_MAX {
+        let name = "$WASM_RESULT_GLOBAL$k"
+        out.push("module asm \".globaltype $name, i64\"\nmodule asm \".hidden $name\"\n")
+        out.push("module asm \".globl $name\"\nmodule asm \"$name:\"\n")
+    }
+    out
+}
+
+/// Whether `bytes` are LLVM bitcode.
+priv fn wasm_is_bitcode(bytes: [u8]) -> bool {
+    bytes.len() > 4 && bytes[0] == 'B' && bytes[1] == 'C' && bytes[2] == 0xC0 && bytes[3] == 0xDE
+}
+
+/// Run one tool of the edit, failing on a nonzero exit.
+priv fn wasm_lto_run(program: str, argv: Vec<str>) needs { std.os.Libc } fails { LinkFault } {
+    let cmd = std.sys.Command { env: .Some(cc_scrubbed_env()), ..link_cc_command(program, argv, false) }
+    let _ = provide { std.sys.SystemProcess } { link_run_process(cmd, "wasm lto")? }
+}
+
+/// Edit the optimized module `path` and compile it to `path.o`.
+priv fn wasm_lto_codegen(cc: str, base: Vec<str>, features: Vec<str>, path: str) -> bool needs { std.os.Libc } {
+    let compiled: Option<bool> = try {
+        let ll = "$path.in.ll"
+        let read = base.clone()
+        read.append_cloned(["-S", "-emit-llvm", "-x", "ir", path.clone(), "-o", ll.clone()])
+        wasm_lto_run(cc, read)?
+        let disk = system_disk()
+        let .Some(text) = wasm_lto_edit(std.bytes.to_str(disk_read(mut disk, ll)?)?) else { return false }
+        let edited = "$path.out.ll"
+        write_rsp_exclusive(edited, text)?
+        let compile = base.clone()
+        compile.append_cloned(features)
+        compile.append_cloned(["-c", "-ffunction-sections", "-fdata-sections", "-x", "ir", edited, "-o", "$path.o"])
+        wasm_lto_run(cc, compile)?
+        true
+    }
+    compiled ?? false
+}
+
+/// Compile the optimized modules `parts` after the edit and link them with `natives` in place of
+/// `link_out`. Any failure leaves `link_out` as it is.
+priv fn wasm_lto_relink(
+    plan: LinkPlan, inputs: LinkInputs, cc: str, wasm_ld: str, dir: str, natives: Vec<str>,
+    parts: Vec<str>, link_out: str,
+) needs { std.os.Libc } {
+    let base: Vec<str> = [
+        "--target=${plan.target.triple()}", wasm_opt_flag(plan.knobs.opt), "-Wno-override-module",
+        "-Xclang", "-disable-llvm-passes",
+    ]
+    let features: Vec<str> = []
+    for f in link_wasm_features(plan).split(",") {
+        features.append_cloned(["-Xclang", "-target-feature", "-Xclang", f.clone()])
+    }
+    let globals = "$dir/globals.ll"
+    let _: Option<()> = try {
+        write_rsp_exclusive(globals, wasm_result_globals_ir(plan.target.triple()))?
+        let built = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            std.tasks.par_map(parts.view_of(), |p: str| -> bool { wasm_lto_codegen(cc, base, features, p) })
+        }
+        for ok in built { if !ok { return } }
+        let compile = base.clone()
+        compile.append_cloned(features)
+        compile.append_cloned(["-c", "-x", "ir", globals, "-o", "$dir/globals.o"])
+        wasm_lto_run(cc, compile)?
+        let objects = natives.clone()
+        for p in parts { objects.push("$p.o") }
+        objects.push("$dir/globals.o")
+        let second = LinkPlan { objects, thinlto_cache_dir: .None, ..plan.clone() }
+        let no_natives = LinkInputs { native_objs: [], ..inputs.clone() }
+        write_rsp_exclusive("$dir/second.rsp", link_rsp_text(second, no_natives))?
+        let out_dir = "$dir/out"
+        std.os.mkdir(out_dir, 448u32)?
+        let out = link_wasm_stage_out(out_dir)
+        // A signature the edit changed on one side only is a warning, and a trap at run time.
+        let argv = link_wasm_argv(second, no_natives, "$dir/second.rsp", out)
+        argv.push("--fatal-warnings")
+        wasm_lto_run(wasm_ld, argv)?
+        std.os.rename(out, link_out)?
+    }
+}
+
+/// `wasm-ld --lto-O<n>` generates code at 2 or 3 alone; match it.
+priv fn wasm_opt_flag(opt: Option<OptLevel>) -> str {
+    if opt_level_lld_flag(opt ?? OptLevel.O3) == "-O3" { "-O3" } else { "-O2" }
+}
+
+/// Link `plan` with the edit this file describes, writing the module to `link_out`. Returns `false`
+/// when the caller has to run the ordinary link: nothing here was bitcode, or this `wasm-ld` refuses
+/// `--save-temps`. `cc` is the Clang that compiles for the target.
+priv fn link_wasm_lto(
+    plan: LinkPlan, inputs: LinkInputs, cc: str, wasm_ld: str, scratch_dir: str, link_out: str,
+) -> bool needs { std.os.Libc } {
+    if !(plan.purpose is .Release) || plan.knobs.lto is .Off { return false }
+    let dir = join_root_rel(scratch_dir, "lto")
+    defer { std.os.remove_all(dir) ?? () }
+    let staged: Vec<str> = []
+    let natives: Vec<str> = []
+    // A module without a ThinLTO summary joins the one regular LTO partition, named by the output.
+    let temps: Vec<str> = ["$link_out.0.5.precodegen.bc"]
+    let linked: Option<()> = try {
+        std.os.mkdir(dir, 448u32)?
+        let disk = system_disk()
+        let objects = link_dedup_objects_for(plan, inputs, true)
+        for i in 0..objects.len() {
+            let bytes = disk_read(mut disk, objects[i])?
+            if wasm_is_bitcode(bytes) {
+                // `--save-temps` writes beside each input, and the object cache owns this one.
+                let copy = "$dir/$i.o"
+                write_file_bytes(copy, bytes)?
+                temps.push("$copy.5.precodegen.bc")
+                staged.push(copy)
+            } else {
+                staged.push(objects[i].clone())
+                natives.push(objects[i].clone())
+            }
+        }
+        if temps.len() == 1 { return false }
+        let first = LinkPlan { objects: staged, thinlto_cache_dir: .None, ..plan.clone() }
+        let no_natives = LinkInputs { native_objs: [], ..inputs.clone() }
+        write_rsp_exclusive("$dir/first.rsp", link_rsp_text(first, no_natives))?
+        let argv = link_wasm_argv(first, no_natives, "$dir/first.rsp", link_out)
+        argv.push("--save-temps")
+        wasm_lto_run(wasm_ld, argv)?
+    }
+    if linked is .None { return false }
+    let parts: Vec<str> = []
+    for t in temps { if std.os.exists(t) ?? false { parts.push(t.clone()) } }
+    // A module with no part of its own is in the regular partition. When neither exists, this
+    // linker ignored `--save-temps`, and a second link would lose code.
+    if parts.len() + 1 < temps.len() && !(std.os.exists(temps[0]) ?? false) { return true }
+    wasm_lto_relink(plan, inputs, cc, wasm_ld, dir, natives, parts, link_out)
+    true
+}

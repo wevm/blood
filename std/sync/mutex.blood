@@ -255,6 +255,12 @@ priv fn mutex_lock_slow_inner(state_a: u64, owner_a: u64, initial: u32, hint: bo
     let tid = if suspendable { mutex_self_tid() } else { mutex_os_tid() };
     mutex_trap_deadlock(mutex_same_thread(std.rt.atomic_load_at<u64>(owner_a, Ordering.Acquire), tid));
     mutex_trap_unrecoverable(mutex_is_poisoned_state(initial));
+    // A Wasm module runs one thread, so nobody else can release a held lock. Trapping here also
+    // keeps the parking and scheduler code out of every module that takes a lock.
+    if std.os.target() is .Wasm {
+        mutex_trap_deadlock(true);
+        return ()
+    }
     let cur = initial;
     if std.perf.steps() == 0 {
         let spins: u32 = 0;
