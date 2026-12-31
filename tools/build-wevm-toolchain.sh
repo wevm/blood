@@ -6,7 +6,8 @@
 # tools/install/install.sh takes, and the command that installs them is printed last.
 #
 # Needs clang and lld 16 or newer ($BLOOD_CC), curl, tar, and about 6 GB of memory at BLOOD_JOBS=3.
-# `share/` and `blood-dev` come from the seed, since the fork changes neither.
+# `share/` and `blood-dev` come from the seed, since the fork changes neither. The migration rules come
+# from this checkout, so that `blood rewrite --to` knows the version it builds.
 set -eu
 umask 022
 die() { printf 'build-wevm-toolchain: %s\n' "$*" >&2; exit 1; }
@@ -15,13 +16,16 @@ die() { printf 'build-wevm-toolchain: %s\n' "$*" >&2; exit 1; }
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
-version=0.0.28
+seed_version=0.0.28
+# The compiler's own version names the archive. It is ahead of the seed's while a release is prepared.
+part() { sed -n "s/^pub const BLOOD_VERSION_$1: u16 = \([0-9]*\)u16\$/\1/p" "$root/compiler/ir/version.blood"; }
+version=$(part MAJOR).$(part MINOR).$(part PATCH)
 
 case "$(uname -s)-$(uname -m)" in
     Linux-x86_64) host=linux-x86_64 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
     Linux-aarch64) host=linux-arm64 sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
     Darwin-arm64) host=macos-arm64 sum=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
-    *) die "no $version release for $(uname -s) $(uname -m)" ;;
+    *) die "no $seed_version release for $(uname -s) $(uname -m)" ;;
 esac
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
@@ -34,7 +38,7 @@ if [ -z "$seed" ]; then
     seed=$work/seed
     mkdir "$seed"
     curl -fsSL -o "$work/seed.tar.gz" \
-        "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$host.tar.gz"
+        "https://github.com/anomalyco/blood/releases/download/v$seed_version/blood-$seed_version-$host.tar.gz"
     [ "$(sha256 "$work/seed.tar.gz")" = "$sum" ] || die "the seed's sha256 does not match"
     tar -xzf "$work/seed.tar.gz" -C "$seed"
 fi
@@ -51,14 +55,18 @@ sh "$root/tools/stage-bootstrap-ws.sh" "$work/src" "$root"
 (cd "$root" && "$kit/blood" --db "$work/std-db" build --std-store "$kit/std-store")
 [ -s "$kit/std-store/sysroot.k2" ] || die "the std store holds no sysroot.k2"
 cp -R "$seed/share" "$seed/blood-dev" "$kit/"
+cp "$root"/releases/migrations/to-*.blood "$kit/share/migrations/"
 cp "$root/LICENSE" "$root/THIRD-PARTY-NOTICES.md" "$root/UNICODE-LICENSE.txt" "$kit/"
 
-"$kit/blood" --version
+case "$("$kit/blood" --version)" in
+    *" $version "*) ;;
+    *) die "the compiler does not report $version" ;;
+esac
 name=blood-$version-$host.tar.gz
 tar -czf "$out/$name" -C "$kit" .
 printf '%s  %s\n' "$(sha256 "$out/$name")" "$name" >"$out/SHA256SUMS.txt"
 
-# The installer keeps a v0.0.28 it already has from the same repository, so remove that one first.
+# The installer keeps a v$version it already has from the same repository, so remove that one first.
 cat <<EOF
 Install it in place of the $version release:
   rm -rf ~/.blood/toolchains/v$version

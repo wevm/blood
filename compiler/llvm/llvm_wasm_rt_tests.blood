@@ -976,7 +976,9 @@ test "freestanding f16 libcalls survive wasm32 ThinLTO and strip cleanly when un
     }
     let win_ir = ""
     push_windows_f16_libcalls(mut win_ir)
-    assert !win_ir.contains("@llvm.compiler.used")
+    let want_win_cu = "@llvm.compiler.used = appending global [2 x ptr] "
+    want_win_cu.push("[ptr @__extendhfsf2, ptr @__truncsfhf2], section \"llvm.metadata\"\n")
+    assert win_ir.contains(want_win_cu)
 
     provide { std.os.Libc } {
         let cc = ir_judge_cc()

@@ -427,9 +427,9 @@ priv fn DecodedDependencies.resolve(move d: DecodedDependencies, mut owner: bloo
 /// An append-only dictionary local to one evaluated fence. Unlike the disk
 /// interner, a fresh observation includes exact input presence as well.
 priv struct PlannerRow {
-    reads: Vec<u32>
-    outputs: Vec<blood_core.Projection>
-    peers: Vec<blood_core.OutputKey>
+    priv reads: Vec<u32>
+    priv outputs: Vec<blood_core.Projection>
+    priv peers: Vec<blood_core.OutputKey>
 }
 
 pub struct PlannerTrace {
@@ -2073,7 +2073,7 @@ priv fn replay_evidence_in(mut cs: QuerySession, source: EvidenceFacetSource) ->
 
 /// The stamp a link row vouches for, read out of the cached `LinkInputs` so the check can
 /// reopen the unit's input without cloning the whole link.
-priv struct ReplayUnitStamp { key: DevKey, counted: bool, stamp: blood.Hash }
+priv struct ReplayUnitStamp { priv key: DevKey, priv counted: bool, priv stamp: blood.Hash }
 
 /// One link row's evidence: its `(key, stamp)` pair, after checking the unit input it names on a
 /// `dev_image` pin. A Release stamp names its inputs, not stored bytes: the row carries it alone.

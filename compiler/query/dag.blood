@@ -10,7 +10,7 @@ namespace blood.query;
 /// Where a shared front row's signature lies: the raw `Shared<Vec<blood.Sig>>` box of
 /// `DagState.sig_chunks` it was sealed in and its index there (`dag_sig_seal`).
 @derive(Copy)
-priv struct DagSigRef { chunk: u64, idx: u32 }
+priv struct DagSigRef { priv chunk: u64, priv idx: u32 }
 
 /// Shared DAG front row paired with its write-once slot in `DagState.sig_chunks` (`dag_sig_seal`).
 /// `pool_idx` is stored `.Relaxed` before `pool_chunk` transitions `0 -> nonzero` with `.Release`;
@@ -18,11 +18,11 @@ priv struct DagSigRef { chunk: u64, idx: u32 }
 /// borrows an exact clone of this entry's own signature. Placed before `entry` to share the
 /// `EbrEntry` first cache line with `key`, `hash`, `born`, and `dead`.
 priv struct DagPooled<T> {
-    pool_chunk: std.sync.Atomic<u64>
-    pool_idx: std.sync.Atomic<u32>
+    priv pool_chunk: std.sync.Atomic<u64>
+    priv pool_idx: std.sync.Atomic<u32>
     /// Precomputed `sig_row_flags` when staged (`0` if pool refused); sits in padding.
-    flags: u8 = 0u8
-    entry: T
+    priv flags: u8 = 0u8
+    priv entry: T
 }
 
 priv fn dag_pooled_new<T>(move entry: T, flags: u8) -> DagPooled<T> {
@@ -61,9 +61,9 @@ struct EbrView { priv table: u64 = 0, priv ver: u64 = 0 }
 /// (`ObsTables.track_delta`), probed before the snapshot (`obs_pre_with`).
 @derive(Copy)
 priv struct ObsDelta {
-    outs: EbrView = EbrView {},
-    ins: EbrView = EbrView {},
-    buckets: EbrView = EbrView {},
+    priv outs: EbrView = EbrView {},
+    priv ins: EbrView = EbrView {},
+    priv buckets: EbrView = EbrView {},
 }
 
 /// Smallest slot count and chunk directory an `EbrTable` starts with (powers of two).
@@ -82,19 +82,19 @@ priv const EBR_SCRATCH_MAX: u64 = 8192
 /// index. Thread 0 alone writes it, only ever filling an empty cell and keeping a quarter of the
 /// slots empty, so the probe chain a reader walks only grows and always ends.
 priv struct EbrTable {
-    mask: u64
-    chunks: Vec<std.sync.Atomic<u64>>
-    slots: Vec<std.sync.Atomic<u64>>
+    priv mask: u64
+    priv chunks: Vec<std.sync.Atomic<u64>>
+    priv slots: Vec<std.sync.Atomic<u64>>
 }
 
 /// One row an `EbrMap` sealed: versions from `born` up to, not including, `dead` (0 while it
 /// lives) read it. `hash` is the key's `ebr_mix`.
 priv struct EbrEntry<K, V> {
-    key: K
-    hash: u64
-    born: u64
-    dead: std.sync.Atomic<u64>
-    val: V
+    priv key: K
+    priv hash: u64
+    priv born: u64
+    priv dead: std.sync.Atomic<u64>
+    priv val: V
 }
 
 /// The key hash an `EbrTable` probes with: its top 16 bits tag a slot word, its low bits start the
@@ -210,14 +210,13 @@ priv fn ebr_digest(view: EbrView, key: blood_core.OutputKey) -> Option<blood_cor
 
 /// One retired `DagBag` box paired with the newest epoch that can still read it.
 @derive(Copy)
-priv struct RetiredBox { raw: u64, until: u64 }
+priv struct RetiredBox { priv raw: u64, priv until: u64 }
 
 /// Every `Shared<T>` box an `EbrMap` lends to workers, by raw pointer. A box stays held until no
 /// pinned epoch can see it. Thread 0 alone touches it, and retires boxes at the current epoch, so
 /// `retired` runs oldest first and a reclaim pops a prefix of it.
 linear struct DagBag<T> {
     priv boxes: Vec<std.sync.Shared<T>>
-    priv raws: Vec<u64>
     priv pos: Map<u64, u64>
     // Retired boxes from `head` on, each paired with the newest epoch that can still read it.
     priv retired: Vec<RetiredBox>
@@ -227,16 +226,15 @@ linear struct DagBag<T> {
 }
 
 fn DagBag.new<T>() -> DagBag<T> {
-    DagBag<T> { boxes: Vec.new(), raws: [], pos: Map.new(), retired: [], head: 0, floor: 0 }
+    DagBag<T> { boxes: Vec.new(), pos: Map.new(), retired: [], head: 0, floor: 0 }
 }
 
 /// Box `value` and lend its raw pointer.
 fn DagBag.add<T: std.Portable + std.Shareable>(mut b: DagBag<T>, move value: T) -> u64 {
     let sh = std.sync.Shared.new<T>(move value)
     let raw = std.rt.shared_raw_ptr<T>(sh)
-    b.pos.insert(raw, b.raws.len())
+    b.pos.insert(raw, b.boxes.len())
     b.boxes.push(move sh)
-    b.raws.push(raw)
     raw
 }
 
@@ -270,12 +268,10 @@ fn DagBag.reclaim<T: std.Portable + std.Shareable>(mut b: DagBag<T>, oldest: u64
 /// Release the box at `raw`, moving the last held box into its slot.
 fn DagBag.release<T: std.Portable + std.Shareable>(mut b: DagBag<T>, raw: u64) {
     let .Some(i) = b.pos.remove(raw) else { return }
-    let last = b.raws.len() - 1
+    let last = b.boxes.len() - 1
     if i != last {
-        b.raws[i] = b.raws[last]
-        b.pos.insert(b.raws[i], i)
+        b.pos.insert(std.rt.shared_raw_ptr<T>(b.boxes[last]), i)
     }
-    b.raws.truncate(last)
     let removed = try b.boxes.swap_remove(i)
     match move removed {
         .Ok { value: sh } => std.sync.Shared.release<T>(move sh)
@@ -655,13 +651,11 @@ priv fn ebr_take_sealed<K: std.Portable + std.Shareable + std.Storable, V: std.P
     m.chunk_count = 0
     m.used = 0
     m.live = 0
-    let DagBag { boxes, raws, .. } = move chunks
+    let DagBag { boxes, .. } = move chunks
     let kept: Vec<std.sync.Shared<Vec<EbrEntry<K, V>>>> = []
-    let i: u64 = 0
     for sh in move boxes {
         // A chunk retired by an earlier reset holds no row of the newest version.
-        let current = sealed.contains(raws[i])
-        i += 1
+        let current = sealed.contains(std.rt.shared_raw_ptr<Vec<EbrEntry<K, V>>>(sh))
         if current { kept.push(move sh) } else { std.sync.Shared.release<Vec<EbrEntry<K, V>>>(move sh) }
     }
     kept
@@ -696,11 +690,11 @@ fn EbrMap.close_par<K: std.Portable + std.Shareable + std.Storable, V: std.Porta
 }
 
 /// A pinned parameter and its `input_digest`, read as one row (`read_settled`).
-priv struct DagParam { bytes: Vec<u8>, digest: blood_core.ContentDigest }
+priv struct DagParam { priv bytes: Vec<u8>, priv digest: blood_core.ContentDigest }
 
 /// A deriver program Thread 0 decoded once: its Behavior read and the raw `Shared<DecodedProgram>`
 /// box every later epoch shares.
-priv struct DagProgram { read: blood_core.Read, item: u64 }
+priv struct DagProgram { priv read: blood_core.Read, priv item: u64 }
 
 /// The tables one DAG epoch lends its workers, each an `EbrView`, and the raw `Shared<Store>`
 /// the owner's image is lent through. Each epoch boxes one (`DagState.views`); a packet carries
@@ -709,22 +703,22 @@ priv struct DagProgram { read: blood_core.Read, item: u64 }
 /// known reads against (`horizon_obs_pre`), or 0 when the wave tables none (`dag_obs_publish`),
 /// and `obs_delta` what Thread 0 tabled since that snapshot.
 priv struct DagView {
-    store: u64 = 0
-    front_raw: u64 = 0
-    obs: u64 = 0
-    obs_delta: ObsDelta = ObsDelta {}
-    computed: EbrView = EbrView {}
-    digests: EbrView = EbrView {}
-    admitted: EbrView = EbrView {}
-    params: EbrView = EbrView {}
-    signatures: EbrView = EbrView {}
-    fields: EbrView = EbrView {}
-    loans: EbrView = EbrView {}
-    buckets: EbrView = EbrView {}
-    bindings: EbrView = EbrView {}
-    programs: EbrView = EbrView {}
+    priv store: u64 = 0
+    priv front_raw: u64 = 0
+    priv obs: u64 = 0
+    priv obs_delta: ObsDelta = ObsDelta {}
+    priv computed: EbrView = EbrView {}
+    priv digests: EbrView = EbrView {}
+    priv admitted: EbrView = EbrView {}
+    priv params: EbrView = EbrView {}
+    priv signatures: EbrView = EbrView {}
+    priv fields: EbrView = EbrView {}
+    priv loans: EbrView = EbrView {}
+    priv buckets: EbrView = EbrView {}
+    priv bindings: EbrView = EbrView {}
+    priv programs: EbrView = EbrView {}
     // True once at least one `DagState.sig_chunks` chunk was sealed and sharing is active.
-    has_sig_pool: bool = false
+    priv has_sig_pool: bool = false
 }
 
 /// A front table of a DAG epoch, as `dag_table` names it.
