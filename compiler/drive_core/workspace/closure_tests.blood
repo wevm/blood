@@ -335,3 +335,38 @@ test "pkg_program_member_entries matches root-entry ownership and rejects count 
     }
     assert pkg_program_member_entries(bad, .None) is .None
 }
+
+test "pkg_filter_program filters nested and unclean unloaded paths" {
+    // `pkg_filter_program` keeps only `pkg/a`'s own files and `unloaded` entries, excluding
+    // nested `pkg/a/sub`, sibling `pkg/ab`, exact root name without `/`, and unclean paths.
+    let pkgs: Vec<blood.PkgMeta> = [
+        make_test_pkg(1, "a", "pkg/a", .User, [], []),
+        make_test_pkg(2, "sub", "pkg/a/sub", .User, [], []),
+        make_test_pkg(3, "ab", "pkg/ab", .User, [], []),
+    ]
+    let names = Map.new<blood.PackageId, str>()
+    for p in pkgs { names.insert(p.id, p.name.clone()) }
+    let prog = PkgProgram {
+        root: .None,
+        files: [
+            make_test_file("pkg/a/lib.blood", false),
+            make_test_file("pkg/a/sub/mod.blood", false),
+            make_test_file("pkg/ab/lib.blood", false),
+        ],
+        purpose: .Ordinary,
+        pkgs,
+        names,
+        member_dirs: ["pkg/a", "pkg/a/sub", "pkg/ab"],
+        unloaded: [
+            "pkg/a/skip.blood",
+            "pkg/a/sub/skip.blood",
+            "pkg/ab/skip.blood",
+            "pkg/a",
+            "pkg/a//skip.blood",
+        ],
+    }
+    let got = pkg_filter_program(prog, [member_key("a", "pkg/a")], .Ordinary) ?? fail NotFound {}
+    let got_paths: Vec<str> = [f.path.clone() for f in got.files]
+    assert got_paths == ["pkg/a/lib.blood"]
+    assert got.unloaded == ["pkg/a/skip.blood"]
+}

@@ -127,12 +127,6 @@ priv fn DagOverlay.clear_live(mut d: DagOverlay) {
     d.retired = []
 }
 
-/// Check whether `key` is resident in `loan`'s lent image without faulting a page.
-priv fn dag_loan_can_fetch(loan: Option<DagLoan>, key: blood_core.InputKey) -> bool {
-    let .Some(l) = loan else { return false }
-    dag_can_fetch(l.store, .Some(l.fence), key)
-}
-
 priv fn dag_admit_wave_image(mut owner: blood.store_v2.Session, mut wave: Wave, mut cache: Cache) needs { std.sys.Fs } {
     let fence = owner.view().fence()
     if wave.dag.image_fence == .Some(fence) { return }
@@ -909,7 +903,7 @@ priv fn dag_owner_need(d: DagDone, wave: Wave, sidecar: bool) -> DagOwnerNeed {
                 continue
             }
             if sidecar && rem > 0u64 { rem -= 1u64; continue }
-            if !dag_loan_can_fetch(wave.dag.loan, key) { return .Missing }
+            if !dag_can_fetch(wave.dag.loan, key) { return .Missing }
         }
     }
     if has_ring { .Ring } else { .None }
@@ -1032,20 +1026,22 @@ priv fn dag_deal(
     mut sched: DagSched, wave: Wave, claims: [Claim], per: u64, free: u64,
     fence: blood_core.PublishFence, mut packets: Vec<DagPacket>,
 ) {
-    let fresh: Vec<Claim> = [c for c in claims if !sched.flight.contains(c.product)]
-    if fresh.len() == 0 { return }
-    let n = std.num.min(free, (fresh.len() + per - 1) / per)
-    let order: Vec<u64> = [i for i in 0..fresh.len()]
-    if n > 1 && fresh.len() > 1 {
-        let cost = claim_costs(wave, fresh.view_of())
-        order.sort_by_key(|i: u64| -> u64 { cost[i] })
+    let order: Vec<u64> = [
+        i for i in 0..claims.len() if !sched.flight.contains(claims[i].product)
+    ]
+    if order.len() == 0 { return }
+    let n = std.num.min(free, (order.len() + per - 1) / per)
+    if n > 1 && order.len() > 1 {
+        let keyed: Vec<(u64, u64)> = [(claim_cost(wave, claims[i].product), i) for i in order]
+        keyed.sort_by_key(|e: (u64, u64)| -> u64 { e.0 })
+        order = [e.1 for e in keyed]
     }
     let base = packets.len()
     for _ in 0..n { packets.push(dag_packet(mut sched, fence)) }
     for k in 0..order.len() {
-        let c = fresh[order[k]]
+        let c = claims[order[k]].clone()
         let _ = sched.flight.insert(c.product)
-        packets[base + k % n].tasks.push(c)
+        packets[base + k % n].tasks.push(move c)
     }
 }
 

@@ -434,9 +434,10 @@ pub fn pkg_filter_program(
         if p.is_external { dir_owners.push((p.root.clone(), p.id)) }
     }
 
+    let root_index = blood.ingest.PkgRootIndex.new(orig_pkgs)
     let files: Vec<ManifestFile> = []
     for f in move orig_files {
-        let owner = blood.ingest.pkg_id_of_path(orig_pkgs, f.path)
+        let owner = root_index.pkg_id(f.path)
         let .Some(pkg_purpose) = kept.get_cloned(owner) else { continue }
         if f.is_test && !load_purpose_takes_tests(pkg_purpose) { continue }
         files.push(move f)
@@ -444,7 +445,7 @@ pub fn pkg_filter_program(
 
     let unloaded: Vec<str> = []
     for u in move orig_unloaded {
-        let owner = blood.ingest.pkg_id_of_path(orig_pkgs, u)
+        let owner = root_index.pkg_id(u)
         if kept.get_cloned(owner) is .Some(_) { unloaded.push(move u) }
     }
 
