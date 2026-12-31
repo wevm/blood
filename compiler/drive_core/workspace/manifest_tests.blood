@@ -984,6 +984,9 @@ test "pkg_native_link finds the nearest startup.order on ordinary ELF links" {
         disk_replace(mut d, "ws/mid/package.blood", std.bytes.of_str("Package { name: \"mid\", deps: [Dep { name: \"far\" }] }\n"))?
         disk_replace(mut d, "ws/far/package.blood", std.bytes.of_str("Package { name: \"far\" }\n"))?
         disk_replace(mut d, "ws/near/package.blood", std.bytes.of_str("Package { name: \"near\" }\n"))?
+        for name in ["mid", "far", "near"] {
+            disk_replace(mut d, "ws/$name/lib.blood", std.bytes.of_str("namespace $name\npub fn x() -> u8 { 1 }\n"))?
+        }
         assert pkg_native_link(mut d, "ws", "app/main.blood", "linux-x64")?.order_file == ""
 
         // A dependency's file needs no `ffi`, and a direct dependency's wins over a deeper one's.

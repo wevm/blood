@@ -1898,6 +1898,32 @@ test "drive test_runner: per-DB ThinLTO purge fails closed when a post-lock unli
     }
 }
 
+test "a startup.order file's functions come before the program's own symbol order" {
+    if std.os.target() is .Windows | .Wasm { return }
+    provide { std.os.Libc } {
+        let names: Vec<str> = ["BLOOD_CC", "BLOOD_LD", "BLOOD_USE_MOLD", "BLOOD_DIRECT_LD", "BLOOD_NO_LLD", "BLOOD_VERIFY", "TEST_LOG"]
+        let saved = letest_save_env(names)
+        defer { letest_restore_env(names, saved) }
+        for k in ["BLOOD_CC", "BLOOD_LD", "BLOOD_NO_LLD", "BLOOD_VERIFY"] { host_unsetenv(k) }
+        host_setenv("BLOOD_DIRECT_LD", "0")
+        host_setenv("BLOOD_USE_MOLD", "0")
+        let dir = scratch_work_dir("link-startup-order")?
+        defer { std.os.remove_all(dir) ?? () }
+        let clang = "$dir/clang"
+        letest_write(clang, "#!/bin/sh\nfor a in \"$$@\"; do\n  if [ \"$$prev\" = \"-o\" ]; then out=\"$$a\"; fi\n  prev=\"$$a\"\n  case \"$$a\" in --symbol-ordering-file=*) cat \"$${a#*=}\" >> \"$$TEST_LOG\" ;; esac\ndone\nprintf 'BIN' > \"$$out\"\n")?
+        letest_make_exec(clang)?
+        let obj = "$dir/a.o"
+        letest_write_elf64(obj, LINUX_X64)?
+        letest_write("$dir/startup.order", "main\nboot")?
+        host_setenv("TEST_LOG", "$dir/log")
+        let plan = LinkPlan { objects: [obj], out_path: "$dir/app", purpose: EmitPurpose.Release, target: LINUX_X64, kind: LinkKind.Executable,
+            symbol_order: ["a.f", "boot"],
+            knobs: LinkKnobs { probed_lld: Option.Some(LinkLld.Versioned { ver: 20u64 }), probed_tlsdesc: Option.Some(false) } }
+        let _ = link_objects_with(plan, LinkInputs { order_file: "$dir/startup.order" }, clang)?
+        assert link_test_read_text("$dir/log")? == "main\nboot\na.f\nboot\n"
+    }
+}
+
 test "drive test_runner: link_objects_staged clears ThinLTO cache on disabled per-DB lock, locks real partitions, and skips shared locks" {
     if std.os.target() is .Windows | .Wasm { return }
     provide { std.os.Libc } {

@@ -53,6 +53,10 @@ test "only a Release ELF image linked by ld.lld takes a startup.order file" {
                 assert argv.contains(flag) == want
                 assert argv.contains("-Wl,--no-warn-symbol-ordering") == want
                 assert !link_argv(plan, LinkInputs {}, "r.rsp", "r.tmp", lld).contains("-Wl,--no-warn-symbol-ordering")
+                // `ld.lld` keeps only its last ordering file, so a staged one replaces the package's.
+                let staged = link_argv(LinkPlan { symbol_order: ["f"], ..plan.clone() }, inputs, "r.rsp", "r.tmp", lld)
+                assert !staged.contains(flag)
+                if want { assert staged.contains("--symbol-ordering-file=r.rsp.ver.order") }
             }
         }
     }

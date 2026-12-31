@@ -818,6 +818,15 @@ pub fn link_purge_thinlto_cache_on_overflow(cache_dir: str, stderr: str) needs {
     }
 }
 
+/// The lines of the `startup.order` file `path`, ending in a newline so another list can follow.
+priv fn link_order_file_text(plan: LinkPlan, path: str) -> str needs { std.os.Libc } fails { LinkFault } {
+    let raw = std.bytes.Bytes.new()
+    try { std.os.read_file(path, mut raw)? } catch {
+        std.os.Errno { code } => fail LinkFault.Cc { at: "link ${plan.out_path}", exit: 1, stderr: "cannot read '$path' (errno $code)" }
+    }
+    "${std.text.from_utf8_lossy(raw.view_of())}\n"
+}
+
 priv fn link_objects_staged(
     plan: LinkPlan,
     inputs: LinkInputs,
@@ -973,6 +982,10 @@ priv fn link_objects_staged(
     if plan.kind is LinkKind.CDylib {
         if elf { write_rsp_exclusive(scratch.ver, cdylib_elf_version_script_prefixed(plan.export_symbols.clone(), plan.rt_prefix, target))? }
         else if apple && plan.export_symbols is Option.Some(exports) { write_rsp_exclusive(scratch.ver, cdylib_apple_export_list_for(exports, plan.rt_prefix))? }
+    }
+    if link_symbol_order_text_for(linked, eff_inputs.ld_flags, lld, linked.knobs) is Option.Some(order_text) {
+        let first = if link_order_active(linked, eff_inputs.order_file, lld) { link_order_file_text(plan, eff_inputs.order_file)? } else { "" }
+        write_rsp_exclusive(link_symbol_order_path(scratch.ver), "$first$order_text")?
     }
     // Only ThinLTO keeps a backend cache; a full-LTO link names none (including wasm-ld).
     // Shared partitions are already created and verified under an exclusive flock by the caller.
