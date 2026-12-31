@@ -330,13 +330,13 @@ test "Vec, Bytes and 32-byte aligned items grow and shrink across 16..8192 bound
 }
 
 /// Uses up the startup region, so that every later host block is the host's and may `realloc`.
-priv fn startup_spend() { rt_atomic_store_u64(root_at(ROOT_STARTUP_USED), 0, STARTUP_BYTES) }
+priv fn startup_spend() { std.rt.atomic_store_at<u32>(root_at(ROOT_STARTUP_USED), STARTUP_BYTES.to_u32(), std.sync.Ordering.Release) }
 
 test "startup blocks never reach the host, grow by copying, and give way to the host when spent" {
     if !std.os.linux() || rt_sanitize_flags() != CACHE_SAN_INIT { return }
     buf_flush()
     let bytes = STARTUP_BLOCK_MAX
-    if rt_atomic_load_u64(root_at(ROOT_STARTUP_USED), 0) + 2 * bytes > STARTUP_BYTES { return }
+    if std.rt.atomic_load_at<u32>(root_at(ROOT_STARTUP_USED), std.sync.Ordering.Acquire).to_u64() + 2 * bytes > STARTUP_BYTES { return }
     let first = buf_block(bytes, 16)
     let second = buf_block(bytes - 5, 16)
     assert startup_holds(first) && startup_holds(second) && second != first

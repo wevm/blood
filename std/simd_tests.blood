@@ -1208,6 +1208,13 @@ test "dot-product, madd, and compress SIMD ops match wrapping scalar references"
         }
         assert_usdot_all(acc16, ua64, ib64)
         assert_compress_all(ua64, m64)
+        let (cw32, cw64, cm16) = ([0u32; 16], [0u64; 8], [false; 16])
+        for i in 0..16 {
+            cw32[i] = draw_u32(mut t, mode)
+            cm16[i] = m64[i]
+            if i < 8 { cw64[i] = draw_u64(mut t) }
+        }
+        assert_compress_wide(cw32, cw64, cm16)
     }
 }
 
@@ -2026,6 +2033,121 @@ test "u8x16, u8x32, and u8x64 usdot and compress cover boundaries and match AVX-
     fill_mask_pattern(.Full, mut m64)
     m64[0] = false
     assert_compress_all(z64, m64)
+}
+
+priv fn compress_ok<T: std.Eq>(got: [T], vals: [T], mask: [bool], zero: T) -> bool {
+    let w = 0u64
+    for i in 0..vals.len() {
+        if mask[i] {
+            if got[w] != vals[i] { return false }
+            w += 1
+        }
+    }
+    for i in w..got.len() {
+        if got[i] != zero { return false }
+    }
+    true
+}
+
+priv fn split_compress_masks(
+    m16: [bool; 16],
+) -> (simd<bool, 2>, simd<bool, 4>, simd<bool, 8>, simd<bool, 16>) {
+    let (a2, a4, a8) = ([m16[0], m16[1]], [false; 4], [false; 8])
+    for i in 0..4 { a4[i] = m16[i] }
+    for i in 0..8 { a8[i] = m16[i] }
+    (
+        std.simd.boolx2.from_array(a2),
+        std.simd.boolx4.from_array(a4),
+        std.simd.boolx8.from_array(a8),
+        std.simd.boolx16.from_array(m16),
+    )
+}
+
+priv fn compress_wide_ok(v32: [u32; 16], v64: [u64; 8], m16: [bool; 16]) -> bool {
+    let (m2, m4, m8, m16v) = split_compress_masks(m16)
+    let g32_4 = std.simd.u32x4.compress(std.simd.u32x4.load_slice(v32, 0), m4).to_array()
+    let g32_8 = std.simd.u32x8.load_slice(v32, 0).compress(m8).to_array()
+    let g32_16 = std.simd.u32x16.compress(std.simd.u32x16.from_array(v32), m16v).to_array()
+    let g64_2 = std.simd.u64x2.load_slice(v64, 0).compress(m2).to_array()
+    let g64_4 = std.simd.u64x4.compress(std.simd.u64x4.load_slice(v64, 0), m4).to_array()
+    let g64_8 = std.simd.u64x8.from_array(v64).compress(m8).to_array()
+    compress_ok(g32_4, v32[0..4], m16, 0u32)
+        && compress_ok(g32_8, v32[0..8], m16, 0u32)
+        && compress_ok(g32_16, v32, m16, 0u32)
+        && compress_ok(g64_2, v64[0..2], m16, 0u64)
+        && compress_ok(g64_4, v64[0..4], m16, 0u64)
+        && compress_ok(g64_8, v64, m16, 0u64)
+}
+
+@target_feature(x86: "avx512_v4")
+priv fn kernel_compress_wide_v4(v32: [u32; 16], v64: [u64; 8], m16: [bool; 16]) -> bool {
+    let (m2, m4, m8, m16v) = split_compress_masks(m16)
+    let g32_4 = std.simd.u32x4.compress(std.simd.u32x4.load_slice(v32, 0), m4).to_array()
+    let g32_8 = std.simd.u32x8.compress(std.simd.u32x8.load_slice(v32, 0), m8).to_array()
+    let g32_16 = std.simd.u32x16.compress(std.simd.u32x16.from_array(v32), m16v).to_array()
+    let g64_2 = std.simd.u64x2.compress(std.simd.u64x2.load_slice(v64, 0), m2).to_array()
+    let g64_4 = std.simd.u64x4.compress(std.simd.u64x4.load_slice(v64, 0), m4).to_array()
+    let g64_8 = std.simd.u64x8.compress(std.simd.u64x8.from_array(v64), m8).to_array()
+    compress_ok(g32_4, v32[0..4], m16, 0u32)
+        && compress_ok(g32_8, v32[0..8], m16, 0u32)
+        && compress_ok(g32_16, v32, m16, 0u32)
+        && compress_ok(g64_2, v64[0..2], m16, 0u64)
+        && compress_ok(g64_4, v64[0..4], m16, 0u64)
+        && compress_ok(g64_8, v64, m16, 0u64)
+}
+
+priv fn assert_compress_wide(
+    v32: [u32; 16],
+    v64: [u64; 8],
+    m16: [bool; 16],
+) needs { std.r#test.Asserts } {
+    assert compress_wide_ok(v32, v64, m16)
+    if std.cpu.has_avx512_v4() { assert kernel_compress_wide_v4(v32, v64, m16) }
+}
+
+priv fn run_compress_wide_const() -> bool {
+    let v32: [u32; 16] = [
+        0u32, 1, 0x7fff_ffff, 0x8000_0000, std.u32.MAX, 0x1112_1314, 0x2122_2324, 0x3132_3334,
+        0x4142_4344, 0x5152_5354, 0x6162_6364, 0x9192_9394, 0xa1a2_a3a4, 0xc1c2_c3c4, 0xe1e2_e3e4,
+        0xf1f2_f3f4,
+    ]
+    let v64: [u64; 8] = [
+        0u64, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000,
+        std.u64.MAX, 0x0102_0304_0506_0708, 0x8182_8384_8586_8788, 0xf1f2_f3f4_f5f6_f7f8,
+    ]
+    let m16 = [false; 16]
+    for pat in MASK_PATTERNS {
+        fill_mask_pattern(pat, mut m16)
+        if !compress_wide_ok(v32, v64, m16) { return false }
+    }
+    true
+}
+
+priv const VM_COMPRESS_WIDE_OK: bool = run_compress_wide_const()
+
+test "u32x4/8/16 and u64x2/4/8 compress cover boundaries, VM const eval, and AVX-512" {
+    assert VM_COMPRESS_WIDE_OK
+    let v32: [u32; 16] = [
+        0x0102_0304u32, 0, 0x8000_0000, std.u32.MAX, 0x1112_1314, 0, 0x7fff_ffff, 0x3132_3334,
+        0x4142_4344, 0, 0x6162_6364, 0x9192_9394, 0xa1a2_a3a4, 0, 0xe1e2_e3e4, 0xf1f2_f3f4,
+    ]
+    let v64: [u64; 8] = [
+        0x0102_0304_0506_0708u64, 0, 0x8000_0000_0000_0000, std.u64.MAX,
+        0x7fff_ffff_ffff_ffff, 0, 0x8182_8384_8586_8788, 0xf1f2_f3f4_f5f6_f7f8,
+    ]
+    let m16 = [false; 16]
+    for pat in MASK_PATTERNS {
+        fill_mask_pattern(pat, mut m16)
+        assert_compress_wide(v32, v64, m16)
+    }
+    for li in 0..16 {
+        fill_mask_pattern(.Empty, mut m16)
+        m16[li] = true
+        assert_compress_wide(v32, v64, m16)
+    }
+    fill_mask_pattern(.Full, mut m16)
+    m16[0] = false
+    assert_compress_wide(v32, v64, m16)
 }
 
 test "f32x2, f32x4, and f32x8 arithmetic, abs, sqrt, fma, clamp, and reductions honor IEEE-754 rules" {

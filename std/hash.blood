@@ -2955,3 +2955,16 @@ pub fn std.hash.crc32c_from(crc: u32, d: [u8]) -> u32 {
     if n >= 256u64 { return crc32c_long(crc, d) }
     crc32c_tail(crc ^ 0xffff_ffffu32, d, 0u64)
 }
+
+priv fn crc32c_raw_u64_op(state: u64, word: u64) -> u64 = @intrinsic("crc32c_raw_u64");
+
+/// One raw, un-inverted CRC-32C (Castagnoli, reflected polynomial `0x82f6_3b78`) step folding
+/// the 8 little-endian bytes of `word` into `state`. Unlike [[std.hash.crc32c_from]], neither
+/// `state` nor the result is XORed with `0xffff_ffff`:
+/// `crc32c_raw_u64(crc ^ 0xffff_ffff, word) ^ 0xffff_ffff` matches `crc32c_from` on `word`'s
+/// little-endian bytes. Uses x86-64 `crc32q` when `crc32` is enabled and AArch64 `crc32cx` when
+/// `crc` is enabled, else a portable fallback.
+@inline
+pub fn std.hash.crc32c_raw_u64(state: u32, word: u64) -> u32 {
+    crc32c_raw_u64_op(state.to_u64(), word).to_u32()
+}
