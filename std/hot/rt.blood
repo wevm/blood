@@ -243,11 +243,37 @@ priv fn hot_handle_encode(tbase: u64, plain: u64) -> u64 {
     hot_handle_encode_with(plain, k0, k1)
 }
 
+/// What [[TLS_HOT_MASKED]] adds to a handle that decodes to `plain`. Two decodings of one table
+/// differ only in a slot and a generation, so a mask without the table's key would let a handle's
+/// holder derive a handle that fits halves of two pairs.
 @inline @overflow(wrap)
-priv fn hot_handle_decode(tbase: u64, raw: u64) -> u64 {
+priv fn hot_handle_mask(tbase: u64, plain: u64) -> u64 {
     let k0: u64 = std.rt.atomic_load_at<u64>(tbase + 16u64, std.sync.Ordering.Relaxed)
     let k1: u64 = std.rt.atomic_load_at<u64>(tbase + 24u64, std.sync.Ordering.Relaxed)
-    hot_handle_decode_with(raw, k0, k1)
+    std.hash.wymix(plain ^ k0, k1)
+}
+
+/// Decodes `raw`. A caller that uses one handle again skips the cipher's 27 dependent rounds: the
+/// thread remembers its last decoding and the handle it came from, masked with [[hot_handle_mask]].
+/// A signal handler that decodes between the two stores or the two loads leaves halves of two
+/// pairs, which fit no handle a caller can derive. The remembered pair stands for the cipher alone,
+/// so the slot still decides what is live.
+@inline @overflow(wrap)
+priv fn hot_handle_decode(tbase: u64, raw: u64) -> u64 {
+    let last: u64 = task_tls_read(TLS_HOT_PLAIN)
+    if (task_tls_read(TLS_HOT_MASKED) ^ hot_handle_mask(tbase, last)) == raw { return last }
+    hot_handle_decode_slow(tbase, raw)
+}
+
+/// Decodes `raw` with the cipher and remembers it for [[hot_handle_decode]].
+@inline(never) @overflow(wrap)
+priv fn hot_handle_decode_slow(tbase: u64, raw: u64) -> u64 {
+    let k0: u64 = std.rt.atomic_load_at<u64>(tbase + 16u64, std.sync.Ordering.Relaxed)
+    let k1: u64 = std.rt.atomic_load_at<u64>(tbase + 24u64, std.sync.Ordering.Relaxed)
+    let plain: u64 = hot_handle_decode_with(raw, k0, k1)
+    task_tls_write(TLS_HOT_PLAIN, plain)
+    task_tls_write(TLS_HOT_MASKED, raw ^ hot_handle_mask(tbase, plain))
+    plain
 }
 
 /// Encodes a plain `(gen << 16) | slot` word using the published table's key, or `0` if unready.

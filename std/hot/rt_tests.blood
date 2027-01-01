@@ -108,3 +108,76 @@ test "hot handle permutation matches Speck64/128 vector and cycle-walks around z
         assert hot_handle_decode_with(e, k0, k1) == s
     }
 }
+
+/// Whether decoding through the thread's remembered pair answers what the cipher does, for handles
+/// of two tables in a random order and after pairs torn as a signal handler can tear them.
+priv fn hot_remembered_agrees(seed: u64) -> bool {
+    // Only two headers, so that the VM, which has no table, runs this too.
+    let tables: [u64; 2] = [cell_alloc_aligned(64u64, 64u64), cell_alloc_aligned(64u64, 64u64)]
+    let x: u64 = seed
+    for t in tables {
+        for off: u64 in [16u64, 24u64] {
+            x = (x ^ (x >> 30u64)).wrapping_mul(0xbf58476d_1ce4e5b9u64).wrapping_add(0x9e3779b9_7f4a7c15u64)
+            atomic_store_at<u64>(t + off, x, .Relaxed)
+        }
+    }
+    let first = hot_handle_encode(tables[0], 0x1_0001u64)
+    let raws: [u64; 6] = [
+        0u64, 1u64, first, first ^ 3u64, hot_handle_encode(tables[0], 0x1_0002u64), std.u64.MAX,
+    ]
+    let ok = true
+    for _ in 0u64..200u64 {
+        x = (x ^ (x >> 30u64)).wrapping_mul(0xbf58476d_1ce4e5b9u64).wrapping_add(0x9e3779b9_7f4a7c15u64)
+        let t = tables[(x >> 50u64) % 2u64]
+        let raw = raws[(x >> 33u64) % 6u64]
+        let k0 = atomic_load_at<u64>(t + 16u64, .Relaxed)
+        let k1 = atomic_load_at<u64>(t + 24u64, .Relaxed)
+        let want = hot_handle_decode_with(raw, k0, k1)
+        ok = ok && hot_handle_decode(t, raw) == want
+        // A repeat answers from the remembered pair.
+        ok = ok && hot_handle_decode(t, raw) == want
+        // What a signal handler leaves between the two stores.
+        if (x >> 60u64) < 8u64 {
+            let masked = tls_get(TLS_HOT_MASKED)
+            let _ = hot_handle_decode(t, raws[(x >> 36u64) % 6u64])
+            tls_set(TLS_HOT_MASKED, masked)
+        }
+    }
+    for t in tables { cell_free_aligned(t, 64u64) }
+    ok
+}
+
+test "a remembered handle decodes as the cipher does, across tables and torn pairs" (seed: u64) {
+    assert hot_remembered_agrees(seed)
+}
+
+test "VM fibers decode through a remembered handle as native threads do" (seed: u64) {
+    if !std.rt.fibers_active() { return }
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        scope {
+            let a = fork { hot_remembered_agrees(seed) }
+            let b = fork { hot_remembered_agrees(seed + 8u64) }
+            assert hot_remembered_agrees(seed + 16u64)
+            assert std.tasks.Task.join(move a) is .Ok(true)
+            assert std.tasks.Task.join(move b) is .Ok(true)
+        }
+    }
+}
+
+test "a pair torn by a signal handler accepts no handle one box's holder could derive" {
+    let a = std.hot.box_new_shared<u64>(1u64)
+    let b = std.hot.box_new_shared<u64>(2u64)
+    let tbase = rt_atomic_load_u64(root_at(ROOT_HOT_TBL_BASE), 0u64)
+    let plain_a = hot_handle_decode(tbase, a)
+    let masked_a = tls_get(TLS_HOT_MASKED)
+    let plain_b = hot_handle_decode(tbase, b)
+    // Decoding `a` was interrupted between its stores by a handler that decoded `b`. Both decodings
+    // carry one image tag, so they differ by no more than a slot and a generation.
+    tls_set(TLS_HOT_MASKED, masked_a)
+    let forged = a ^ plain_a ^ plain_b
+    assert std.hot.try_with_box<u64, u64>(forged, |v: u64| -> u64 { v }) is .None
+    assert std.hot.try_with_box<u64, u64>(a, |v: u64| -> u64 { v }) is .Some(1u64)
+    assert std.hot.try_with_box<u64, u64>(b, |v: u64| -> u64 { v }) is .Some(2u64)
+    assert std.hot.try_box_drop<u64>(a) && std.hot.try_box_drop<u64>(b)
+}
