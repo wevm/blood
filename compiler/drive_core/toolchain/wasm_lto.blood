@@ -369,7 +369,7 @@ priv fn wasm_lto_relink(
     let globals = "$dir/globals.ll"
     let _: Option<()> = try {
         write_rsp_exclusive(globals, wasm_result_globals_ir(plan.target.triple()))?
-        let built = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        let built = provide { std.tasks.Tasks = std.tasks.Tasks.Live } {
             std.tasks.par_map(parts.view_of(), |p: str| -> bool { wasm_lto_codegen(cc, base, features, p) })
         }
         for ok in built { if !ok { return } }
