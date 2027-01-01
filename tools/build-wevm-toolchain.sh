@@ -1,7 +1,7 @@
 #!/bin/sh
 # tools/build-wevm-toolchain.sh OUT_DIR - build this fork as an installable toolchain.
 #
-# The v0.0.29 release, or $BLOOD_SEED (an unpacked release folder), builds this checkout's compiler.
+# The v0.0.30 release, or $BLOOD_SEED (an unpacked release folder), builds this checkout's compiler.
 # That compiler then seals this checkout's std. OUT_DIR gets the archive and SHA256SUMS.txt that
 # tools/install/install.sh takes, and the command that installs them is printed last.
 #
@@ -16,15 +16,15 @@ die() { printf 'build-wevm-toolchain: %s\n' "$*" >&2; exit 1; }
 root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$1"
 out=$(CDPATH='' cd "$1" && pwd)
-seed_version=0.0.29
+seed_version=0.0.30
 # The compiler's own version names the archive. It is ahead of the seed's while a release is prepared.
 part() { sed -n "s/^pub const BLOOD_VERSION_$1: u16 = \([0-9]*\)u16\$/\1/p" "$root/compiler/ir/version.blood"; }
 version=$(part MAJOR).$(part MINOR).$(part PATCH)
 
 case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64) host=linux-x86_64 sum=9b79537d6096747979ea1d63d92a14aacd4a041ab8e1b4c6e8e74329ab421083 ;;
-    Linux-aarch64) host=linux-arm64 sum=7d89c373b932ae318c022644e7101fa9a2cd792ff293e76012c19abcc5b51025 ;;
-    Darwin-arm64) host=macos-arm64 sum=f9d08c66232ecf20ac9b57653e9556fd1f21e956e72cae2ba7cf829e303e7e86 ;;
+    Linux-x86_64) host=linux-x86_64 sum=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;;
+    Linux-aarch64) host=linux-arm64 sum=db755c912a1de54152ba1cb7bebcc0cf7266356416df4f29e650df3bae96a387 ;;
+    Darwin-arm64) host=macos-arm64 sum=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed ;;
     *) die "no $seed_version release for $(uname -s) $(uname -m)" ;;
 esac
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }

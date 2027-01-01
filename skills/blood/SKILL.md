@@ -7,7 +7,7 @@ description: Write, test and ship Blood code, or work on the Blood compiler. Use
 
 Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits on default branch unless `--read-only-store`.
 
-- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info` reads `package.lock`/workspace (+ cached manifests); preview with `blood pkg add <name> --dry-run`.
+- **Before coding:** run `blood pkg search <kw>` (offline) and `blood map --sig 'std.*<kw>*'` (plus [Already Exists](#already-exists)) before writing any reusable helper, even small ones. `pkg info <name>` shows locked, workspace, or 1P catalog + sigs; preview with `blood pkg add <name> --dry-run`.
 - **No upfront dump:** do NOT `cat`/read whole `references/*.md` or `blood guide <topic>` upfront; grep one section when stuck.
 - **Inner loop:** edit, `blood test` (reached code; may skip untested `main()`).
 - **Finish:** `blood check` + `blood lint`; `blood build` for binaries.
@@ -15,7 +15,7 @@ Store-backed `.blood` language (`--db DIR`/`$BLOOD_DB`). Auto-syncs disk edits o
 
 > **Pre-alpha:** no back-compat pre-1.0. Backends: [Crypto and TLS](#crypto-and-tls).
 
-The `v0.0.29` snapshot matches the syntax below.
+The `v0.0.30` snapshot matches the syntax below.
 
 ## Write this
 
@@ -178,7 +178,7 @@ Global flags: `--db`, `--store-branch` (not `test`), `--json`, `--color`, `--no-
 ```sh
 (
   set -eu
-  ver=0.0.29
+  ver=0.0.30
   platform=$(uname -sm) || exit 1
   case "$platform" in
     "Darwin arm64") host=macos-arm64 ;;
