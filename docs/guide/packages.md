@@ -32,7 +32,7 @@ Only `name` is required: <=128 ASCII letters, digits, `_`, `-`, `.`; each segmen
 - **C code** needs `ffi`, `allow_ffi` or `allow_callbacks`: see `blood guide ffi`.
 - **Linux startup:** a `startup.order` file beside `package.blood` lists linker symbols, one a line, in the order a program first runs them. A `--release` link through `ld.lld` places those functions first, so a starting program touches few code pages. The entry package's file wins, else the nearest dependency's; it needs no `ffi`, and names the program does not hold are skipped.
 - **Windows:** PE `VERSIONINFO` uses `name` and SemVer `version` (parts `<= 65535`). Optional `windows: Windows { icon, product, description, company, copyright }` needs no `ffi` or `rc.exe`: strings (non-empty, `<= 512` UTF-16 units) map to `ProductName`, `FileDescription`, `CompanyName`, `LegalCopyright`; `icon` is a package-relative `.ico` (`<= 64` images, 4 MiB, group 1).
-- **Other fields:** `trust`, `version`, `src`, `batches`, `unloaded`, and `toolchain` (standalone). A name can't be in both `deps` and `test_deps`.
+- **Other fields:** `trust`, `version`, `src`, `unloaded`, and `toolchain` (standalone). A name can't be in both `deps` and `test_deps`.
 
 ## Workspace and tests
 
@@ -40,9 +40,9 @@ Only `name` is required: <=128 ASCII letters, digits, `_`, `-`, `.`; each segmen
 Workspace { members: ["app", "pkg/*"] }
 ```
 
-`members` is required (`pkg/*` is one level, `pkg/**` all). Optional: `grants`, `toolchain` (below), `default` (no effect yet). Commands cover every member unless you name what to check or test. Start: `blood new [PATH]` (`--lib`, `--workspace`), then `blood test` / `blood build app.main -o ./demo`.
+`members` is required (`pkg/*` is one level, `pkg/**` all). Optional: `grants`, `toolchain` (below). Commands cover every member unless you name what to check or test. Start: `blood new [PATH]` (`--lib`, `--workspace`), then `blood test` / `blood build app.main -o ./demo`.
 
-Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Without `batches`, test files get their own batch (skipped by builds). With it, add `Batch { name: "tests", marks: [.Test, .Leaf], include: [...], exclude: [...] }` (first match wins; paths from workspace or package root; `*` crosses subfolders).
+Put tests in a sibling `foo_tests.blood` (`*_spec.blood`, `tests.blood` and inline `test` also work). Canonical test files automatically get their own `.Test` batch (skipped by builds); use `unloaded` to exclude files.
 
 ## `blood pkg`
 
@@ -90,6 +90,6 @@ Blood's own packages lock to `refs/tags/vX.Y.Z`, so run `blood pkg update` after
 
 Keep these set for `check`/`test`/`build` too. Private GitHub repos: `gh auth login` and `gh auth setup-git`.
 
-See also: `blood guide std`, `blood guide language`, `blood guide ui`. Browse Blood's own packages offline with `blood pkg search`, or read [`pkg/README.md`](../../pkg/README.md).
+See also: `blood guide std`, `blood guide language`, `blood guide ui`, `blood guide tui`. Browse Blood's own packages offline with `blood pkg search`, or read [`pkg/README.md`](../../pkg/README.md).
 
 > **Crypto and TLS:** No default backend. Provide `crypto.awslc` and `tls.awslc` (`allow_ffi: true`, backed by AWS-LC + Argon2) for real apps, `tls.Disabled` for no TLS, or our in-progress pure-Blood `*.Unaudited` for tests (unaudited, along with `std.crypto`, BLAKE3, `bls`, `kzg`, `merkle`, `secp256k1`).

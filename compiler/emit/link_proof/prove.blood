@@ -853,7 +853,7 @@ priv fn lp_hash_order_file(
 /// The largest `startup.order` file a link proof reads.
 priv const ORDER_FILE_MAX_BYTES: u64 = 16u64 << 20u64
 
-/// Implicit ELF link-time library stems passed by `link_platform_args` (`-lm`, `-ldl`,
+/// Implicit ELF link-time library stems passed by `link_argv_with_ver` (`-lm`, `-ldl`,
 /// `-lpthread`) and Clang's Linux driver (`-lc`, `-lgcc`, `-lgcc_s`, `-lgcc_eh`, plus `-lunwind`
 /// and `-latomic` for `libunwind` / `compiler-rt` defaults).
 priv const ELF_IMPLICIT_LIB_STEMS: [str; 9] = [
