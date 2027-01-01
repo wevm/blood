@@ -171,8 +171,8 @@ pub fn buf_handle_store(mut out: str, fe: FnEmitter, spec: BufHandleSpec) {
 priv struct BufCowSpec { priv tag: view str, priv p: view str, priv ptr: view str, priv len: view str, priv sym: view str, priv site: view str }
 
 /// Copies a place's static (`cap == 0`) block onto the heap. The data, the length and the handle
-/// that comes back all travel in registers: the place's own address never reaches the call, so its
-/// `{ ptr, len, cap }` stays register-promoted. Answers the copied data.
+/// that comes back all travel in registers: the place's own address never reaches the call, so a
+/// stack-local `{ ptr, len, cap }` stays register-promoted. Answers the copied data.
 priv fn buf_cow_copy(mut out: str, mut fe: FnEmitter, spec: BufCowSpec) -> str {
     let BufCowSpec { tag, p, ptr, len, sym, site } = spec
     let ht = handle_ty()
@@ -181,16 +181,23 @@ priv fn buf_cow_copy(mut out: str, mut fe: FnEmitter, spec: BufCowSpec) -> str {
     let args = "ptr $ptr, i64 $len, ptr $site"
     inst_ir4(mut out, fe, "  %~0cv = call fastcc ~1 ~2(~3)", tag, ht, sym, args)
     inst_ir2(mut out, fe, "  %~0cd = extractvalue ~1 %~0cv, 0", tag, ht)
-    let cd: str = "%${tag}cd"
-    if fe.ptr_width is PtrWidth.B32 {
-        inst_ir2(mut out, fe, "  %~0cl = extractvalue ~1 %~0cv, 1", tag, ht)
-        inst_ir2(mut out, fe, "  %~0ck = extractvalue ~1 %~0cv, 2", tag, ht)
-        let (cs_tag, cl, ck): (str, str, str) = ("%${tag}cs", "%${tag}cl", "%${tag}ck")
-        buf_handle_store(mut out, fe, BufHandleSpec { tag: cs_tag, p, ptr: cd, len: cl, cap: ck })
-        return cd
-    }
-    inst_ir3(mut out, fe, "  store ~0 %~1cv, ptr ~2, align 8", ht, tag, p)
-    cd
+    inst_ir2(mut out, fe, "  %~0cl = extractvalue ~1 %~0cv, 1", tag, ht)
+    inst_ir2(mut out, fe, "  %~0ck = extractvalue ~1 %~0cv, 2", tag, ht)
+    // Store all 24 bytes back as one integer. Scalar or unpacked-aggregate stores let LICM promote
+    // an indirect handle's fields into cyclic phis, which turns `BasicAA` against `cap` into
+    // `MayAlias` (or hides the `cap` load) and blocks `SimpleLoopUnswitch` from unswitching
+    // `cap == 0`. SROA still splits an integer store for allocas. The data pointer fills the low
+    // 64 bits, so its zero extension is the zeroed B32 pad slot.
+    inst_ir1(mut out, fe, "  %~0ci = ptrtoint ptr %~0cd to i64", tag)
+    inst_ir1(mut out, fe, "  %~0wd = zext i64 %~0ci to i192", tag)
+    inst_ir1(mut out, fe, "  %~0wl = zext i64 %~0cl to i192", tag)
+    inst_ir1(mut out, fe, "  %~0wk = zext i64 %~0ck to i192", tag)
+    inst_ir1(mut out, fe, "  %~0sl = shl nuw i192 %~0wl, 64", tag)
+    inst_ir1(mut out, fe, "  %~0sk = shl nuw i192 %~0wk, 128", tag)
+    inst_ir1(mut out, fe, "  %~0dl = or disjoint i192 %~0wd, %~0sl", tag)
+    inst_ir1(mut out, fe, "  %~0hw = or disjoint i192 %~0dl, %~0sk", tag)
+    inst_ir2(mut out, fe, "  store i192 %~0hw, ptr ~1, align 8", tag, p)
+    "%${tag}cd"
 }
 
 /// Copies a static `.rodata` constant buffer (`cap == 0`) onto the heap before mutating it.

@@ -531,6 +531,7 @@ priv fn ent_sniff_header(src: str) -> Option<HeaderInfo> fails { Error } {
     let is_class = std.text.eq_ignore_ascii_case(kw, "classDiagram")
         || std.text.eq_ignore_ascii_case(kw, "classDiagram-v2")
     let is_timeline = std.text.eq_ignore_ascii_case(kw, "timeline")
+    let is_mindmap = std.text.eq_ignore_ascii_case(kw, "mindmap")
     let kind = if is_flow {
         DiagramKind.Flowchart
     } else if is_seq {
@@ -543,6 +544,8 @@ priv fn ent_sniff_header(src: str) -> Option<HeaderInfo> fails { Error } {
         DiagramKind.Class
     } else if is_timeline {
         DiagramKind.Timeline
+    } else if is_mindmap {
+        DiagramKind.Mindmap
     } else {
         fail .UnsupportedDiagram { header: ent_clamp_utf8(kw, 64), line, col: kw_col }
     }
@@ -601,15 +604,17 @@ priv fn ent_sniff_header(src: str) -> Option<HeaderInfo> fails { Error } {
             }
         }
     }
-    if kind is .Pie | .Class | .Timeline {
+    if kind is .Pie | .Class | .Timeline | .Mindmap {
         if title is .Some(effective_title) {
             if effective_title.trim_view().is_empty() {
                 let message = if kind == .Pie {
                     "expected pie chart title"
                 } else if kind == .Class {
                     "expected class diagram title"
-                } else {
+                } else if kind == .Timeline {
                     "expected timeline title"
+                } else {
+                    "expected mindmap title"
                 }
                 fail .Syntax { line, col: kw_col, message }
             }
