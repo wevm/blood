@@ -1319,11 +1319,28 @@ test "hot table reserves slot 0 for a capacity and tag header, so bump allocatio
     // A host with `mmap` publishes all 65,536 slots; a freestanding `wasm32` image publishes the
     // 1,024 slots it carved from the heap after `mmap` answered `MAP_FAILED`.
     let cap: u64 = std.rt.atomic_load_at<u64>(tbase, std.sync.Ordering.Acquire);
-    assert cap == 65536u64 || cap == 1024u64;
+    assert cap == 65536u64 || (cap >= 1024u64 && cap % 1024u64 == 0u64);
     assert std.rt.atomic_load_at<u64>(tbase + 56u64, std.sync.Ordering.Acquire) == 0x484F_5453_4C4F_5433u64;
     assert hot_debug_slot_index(h) >= 3u64 && hot_debug_slot_index(h) < cap;
     assert try_with_box<u64, u64>(h, |x: u64| -> u64 { x + 1u64 }) is Option.Some(42u64);
     assert hot_debug_slot_state(h) == 1u64;
+}
+
+test "a table of 1,024 slots grows, and boxes of every segment keep their values" {
+    let handles: Vec<u64> = []
+    for i: u64 in 0u64..2600u64 { handles.push(box_new<u64>(i * 3u64)) }
+    for i: u64 in 0u64..2600u64 {
+        assert try_with_box<u64, u64>(handles[i], |x: u64| -> u64 { x }) is Option.Some(got) && got == i * 3u64
+    }
+    // Slots of later segments come back to the free list, and a handle to one goes stale with it.
+    for i: u64 in 1000u64..2600u64 { assert box_into_inner<u64>(handles[i]) == i * 3u64 }
+    for i: u64 in 1000u64..2600u64 {
+        let fresh: u64 = box_new<u64>(i)
+        assert try_box_into_inner<u64>(handles[i]) is Option.None
+        handles[i] = fresh
+    }
+    for i: u64 in 1000u64..2600u64 { assert box_into_inner<u64>(handles[i]) == i }
+    for i: u64 in 0u64..1000u64 { box_drop<u64>(handles[i]) }
 }
 
 test "a forged handle at or past the published slot capacity is refused, never read out of bounds" {
@@ -1331,7 +1348,7 @@ test "a forged handle at or past the published slot capacity is refused, never r
     defer box_drop<u64>(anchor);
     let tbase: u64 = hot_debug_table_base();
     let cap: u64 = std.rt.atomic_load_at<u64>(tbase, std.sync.Ordering.Acquire);
-    assert cap == 65536u64 || cap == 1024u64;
+    assert cap == 65536u64 || (cap >= 1024u64 && cap % 1024u64 == 0u64);
     // Exactly one past the published capacity: 1,024 on `wasm32`. On the native 65,536-slot
     // table no 16-bit slot field can reach `cap`, so the boundary exists only on `wasm32`.
     if cap <= 65535u64 {
