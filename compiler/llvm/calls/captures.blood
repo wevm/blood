@@ -134,7 +134,7 @@ priv fn emit_stack_cap_budget_gate(mut out: str, mut fe: FnEmitter, n: u64) {
     push_ir_load(mut out, fe, scha, "i64", ha, 8)
     let hd = tls_local(mut out, mut fe, "__blood_heap_deadline")
     let schd = ir_id("%schd_", n)
-    push_ir_load(mut out, fe, schd, "i64", hd, 8)
+    push_budget_load(mut out, fe, schd, hd)
     let schov = ir_id("%schov_", n)
     push_ir_icmp(mut out, fe, schov, IcmpPred.Uge, "i64", scha, schd)
     push_ir_cond_br(mut out, fe, schov, ir_id("scbud_", n), ir_id("scalloc_", n))

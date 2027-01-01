@@ -826,6 +826,27 @@ pub fn rt_global_def(mode: RtMode, target: LlvmTarget, link: str, sym: str, init
     Option.Some(rt_global_line(mode, target, sym, link, ty, storage, " $init", align))
 }
 
+/// Whether the thread's budget words (steps left, heap deadline, copy deadline) hold the complement
+/// of their values. They start as `-1`, no limit, and the complement is zero. dyld copies an image's
+/// whole thread-local block for each thread when one start value is not zero, and that touches every
+/// page of it. A static library shares the image of a program it does not know: a Zig program keeps a
+/// 256 KB signal stack there. Only a Darwin `RtMode.Library` needs this, and it shares its words with
+/// no other image and no `--dev` code.
+pub fn rt_budget_is_inverted(mode: RtMode, target: LlvmTarget) -> bool {
+    mode is RtMode.Library && target_is_darwin(target)
+}
+
+/// Whether `sym` is a budget word that [[rt_budget_is_inverted]] inverts.
+pub fn rt_word_is_inverted(mode: RtMode, target: LlvmTarget, sym: view str) -> bool {
+    rt_budget_is_inverted(mode, target)
+        && (sym == "@__blood_steps_left" || sym == "@__blood_heap_deadline" || sym == "@__blood_copy_deadline")
+}
+
+/// The stored form of a budget word without a limit.
+pub fn rt_no_budget_word(mode: RtMode, target: LlvmTarget) -> str {
+    if rt_budget_is_inverted(mode, target) { "0" } else { "-1" }
+}
+
 /// Append `sym`'s definition (`init` its initial value) to `out`. A symbol with no `RT_SIGS` row
 /// writes nothing here and also declares nothing, so the gap surfaces on the first IR test.
 pub fn push_rt_global_def(mut out: str, mode: RtMode, target: LlvmTarget, link: str, sym: str, init: str) {

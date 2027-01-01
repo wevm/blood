@@ -149,19 +149,40 @@ pub fn op_alloc_kind(m: BirModule, mut memo: EmitMemo, f: BirFunction, clean: Ve
     kind
 }
 
+/// Loads a budget word's value into `dst`, whichever form [[rt_budget_is_inverted]] stores it in.
+pub fn push_budget_load(mut out: str, fe: FnEmitter, dst: str, ptr: str) {
+    if !rt_budget_is_inverted(fe.rt_mode, fe.target) {
+        push_ir_load(mut out, fe, dst, "i64", ptr, 8)
+        return
+    }
+    push_ir_load(mut out, fe, "$dst.x", "i64", ptr, 8)
+    inst_ir2(mut out, fe, "  ~0 = xor i64 ~1, -1", dst, "$dst.x")
+}
+
+/// Stores `val` into a budget word. An inverted word goes through a fresh temporary.
+priv fn push_budget_store(mut out: str, mut fe: FnEmitter, val: str, ptr: str) {
+    if !rt_budget_is_inverted(fe.rt_mode, fe.target) {
+        push_ir_store(mut out, fe, "i64", val, ptr, 8)
+        return
+    }
+    let word = ir_id("%bw_", fresh_tmp(mut fe))
+    inst_ir2(mut out, fe, "  ~0 = xor i64 ~1, -1", word, val)
+    push_ir_store(mut out, fe, "i64", word, ptr, 8)
+}
+
 /// Lowers the thread's deadline for one counter: the saved word, the counter it adds to, and the
 /// new deadline written back, so a call cannot exceed what its budget left plus its own limit.
 priv struct DeadlineBumpSpec { cell: str, saved: str, counter: str, cur: str, cand: str, newv: str }
 
 priv fn bump_deadline(mut out: str, mut fe: FnEmitter, spec: DeadlineBumpSpec, limit: u64) {
     let d = tls_local(mut out, mut fe, spec.cell)
-    push_ir_load(mut out, fe, spec.saved, "i64", d, 8)
+    push_budget_load(mut out, fe, spec.saved, d)
     let c = tls_local(mut out, mut fe, spec.counter)
     push_ir_load(mut out, fe, spec.cur, "i64", c, 8)
     inst_ir3(mut out, fe, "  ~0 = call i64 @llvm.uadd.sat.i64(i64 ~1, i64 ~2)", spec.cand, spec.cur, "${limit.to_i64()}")
     inst_ir3(mut out, fe, "  ~0 = call i64 @llvm.umin.i64(i64 ~1, i64 ~2)", spec.newv, spec.saved, spec.cand)
     let d2 = tls_local(mut out, mut fe, spec.cell)
-    push_ir_store(mut out, fe, "i64", spec.newv, d2, 8)
+    push_budget_store(mut out, mut fe, spec.newv, d2)
 }
 
 priv fn deadline_entry(mut out: str, mut fe: FnEmitter, f: BirFunction) {
@@ -179,11 +200,11 @@ priv fn deadline_entry(mut out: str, mut fe: FnEmitter, f: BirFunction) {
 pub fn deadline_restore(mut out: str, mut fe: FnEmitter) {
     if fe.saves_heap {
         let hd = tls_local(mut out, mut fe, "__blood_heap_deadline")
-        push_ir_store(mut out, fe, "i64", "%__saved_hd", hd, 8)
+        push_budget_store(mut out, mut fe, "%__saved_hd", hd)
     }
     if fe.saves_copies {
         let cd = tls_local(mut out, mut fe, "__blood_copy_deadline")
-        push_ir_store(mut out, fe, "i64", "%__saved_bcd", cd, 8)
+        push_budget_store(mut out, mut fe, "%__saved_bcd", cd)
     }
 }
 
@@ -248,10 +269,10 @@ pub fn step_entry(mut out: str, mut fe: FnEmitter, steps: StepCount, ops: Vec<Bi
     match steps {
         StepCount.Own { limit } => {
             let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-            push_ir_load(mut out, fe, "%__saved_sl", "i64", l1, 8)
+            push_budget_load(mut out, fe, "%__saved_sl", l1)
             inst_ir1(mut out, fe, "  %__entry_sl = call i64 @llvm.umin.i64(i64 %__saved_sl, i64 ~0)", "${limit.to_i64()}")
             let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-            push_ir_store(mut out, fe, "i64", "%__entry_sl", l2, 8)
+            push_budget_store(mut out, mut fe, "%__entry_sl", l2)
             if track {
                 emit_rt_tls_word_ptr(mut out, fe, "%__sr_p", std.rt.TLS_STEPS_RESERVE)
                 inst_push(mut out, fe, "  %__saved_sr = load i64, ptr %__sr_p, align 8")
@@ -292,7 +313,7 @@ pub fn step_charge_n(mut out: str, mut fe: FnEmitter, count: u64, origin: Option
     let n = fresh_tmp(mut fe)
     let nid = ir_id("", n)
     let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-    inst_ir2(mut out, fe, "  %sb0_~0 = load i64, ptr ~1, align 8", nid, l1)
+    push_budget_load(mut out, fe, "%sb0_$nid", l1)
     if count == 1u64 {
         inst_ir1(mut out, fe, "  %sb_ov_~0 = icmp eq i64 %sb0_~0, 0", nid)
     } else {
@@ -308,7 +329,7 @@ pub fn step_charge_n(mut out: str, mut fe: FnEmitter, count: u64, origin: Option
         inst_ir2(mut out, fe, "  %sb1_~0 = sub i64 %sb0_~0, ~1", nid, "${count.to_i64()}")
     }
     let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-    inst_ir2(mut out, fe, "  store i64 %sb1_~0, ptr ~1, align 8", nid, l2)
+    push_budget_store(mut out, mut fe, "%sb1_$nid", l2)
 }
 
 pub fn step_charge(mut out: str, mut fe: FnEmitter, origin: Option<u32>) {
@@ -320,7 +341,7 @@ pub fn step_charge(mut out: str, mut fe: FnEmitter, origin: Option<u32>) {
 priv fn emit_contract_restore(mut out: str, mut fe: FnEmitter, nid: str) {
     inst_ir1(mut out, fe, "  %ce_~0 = load i64, ptr %__contract_sl, align 8", nid)
     let l = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-    inst_ir2(mut out, fe, "  store i64 %ce_~0, ptr ~1, align 8", nid, l)
+    push_budget_store(mut out, mut fe, "%ce_$nid", l)
     if tracks_step_reserve(fe.rt_mode) {
         inst_ir1(mut out, fe, "  %ce_cs_~0 = load i64, ptr %__contract_cs, align 8", nid)
         inst_ir1(mut out, fe, "  store i64 %ce_cs_~0, ptr %__cs_p, align 8", nid)
@@ -343,7 +364,7 @@ pub fn step_inst(mut out: str, mut fe: FnEmitter, op: BirOp, origin: Option<u32>
                 let n = fresh_tmp(mut fe)
                 let nid = ir_id("", n)
                 let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-                inst_ir2(mut out, fe, "  %cb_~0 = load i64, ptr ~1, align 8", nid, l1)
+                push_budget_load(mut out, fe, "%cb_$nid", l1)
                 inst_ir1(mut out, fe, "  store i64 %cb_~0, ptr %__contract_sl, align 8", nid)
                 if tracks_step_reserve(fe.rt_mode) {
                     inst_ir1(mut out, fe, "  %cb_cs_~0 = load i64, ptr %__cs_p, align 8", nid)
@@ -360,7 +381,7 @@ pub fn step_inst(mut out: str, mut fe: FnEmitter, op: BirOp, origin: Option<u32>
                     inst_ir1(mut out, fe, "  store i64 %cb_ncs_~0, ptr %__cs_p, align 8", nid)
                 }
                 let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-                push_ir_store(mut out, fe, "i64", "-1", l2, 8)
+                push_ir_store(mut out, fe, "i64", rt_no_budget_word(fe.rt_mode, fe.target), l2, 8)
                 inst_push(mut out, fe, "  store i1 true, ptr %__contract_on, align 1")
             }
             BirOp.ContractEnd if !fe.monotonic_contracts => {
@@ -388,11 +409,11 @@ pub fn step_restore(mut out: str, mut fe: FnEmitter) {
         let n = fresh_tmp(mut fe)
         let nid = ir_id("", n)
         let l1 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-        inst_ir2(mut out, fe, "  %sr0_~0 = load i64, ptr ~1, align 8", nid, l1)
+        push_budget_load(mut out, fe, "%sr0_$nid", l1)
         inst_ir1(mut out, fe, "  %sr1_~0 = sub i64 %__entry_sl, %sr0_~0", nid)
         inst_ir1(mut out, fe, "  %sr2_~0 = sub i64 %__saved_sl, %sr1_~0", nid)
         let l2 = tls_local(mut out, mut fe, STEPS_LEFT_GLOBAL)
-        inst_ir2(mut out, fe, "  store i64 %sr2_~0, ptr ~1, align 8", nid, l2)
+        push_budget_store(mut out, mut fe, "%sr2_$nid", l2)
         if tracks_step_reserve(fe.rt_mode) {
             inst_push(mut out, fe, "  store i64 %__saved_sr, ptr %__sr_p, align 8")
         }

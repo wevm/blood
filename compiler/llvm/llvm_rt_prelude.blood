@@ -69,7 +69,7 @@ priv fn push_runtime_globals(mut out: str, mode: RtMode, target: LlvmTarget, lin
     out.push("\n")
     push_rt_global_def(mut out, mode, target, link, "@__blood_heap_allocs", "0")
     push_rt_global_def(mut out, mode, target, link, "@__blood_heap_bytes", "0")
-    push_rt_global_def(mut out, mode, target, link, "@__blood_heap_deadline", "-1")
+    push_rt_global_def(mut out, mode, target, link, "@__blood_heap_deadline", rt_no_budget_word(mode, target))
     out.push("\n")
     out.push("${DECL_MEMCPY}\n${DECL_MEMMOVE}\n")
 }
@@ -98,7 +98,7 @@ pub fn push_arena_globals(mut out: str, mode: RtMode, target: LlvmTarget, link: 
 }
 
 pub fn push_step_global(mut out: str, mode: RtMode, target: LlvmTarget, link: str) {
-    push_rt_global_def(mut out, mode, target, link, "@$STEPS_LEFT_GLOBAL", "-1")
+    push_rt_global_def(mut out, mode, target, link, "@$STEPS_LEFT_GLOBAL", rt_no_budget_word(mode, target))
     out.push("\n")
 }
 
@@ -269,7 +269,7 @@ priv struct StateHelperOptions {
     attach_arena: bool
 }
 
-priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts: StateHelperOptions, target: LlvmTarget) {
+priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts: StateHelperOptions, mode: RtMode, target: LlvmTarget) {
     let gets: str = ""
     let get_arms: str = ""
     let sets: str = ""
@@ -302,6 +302,8 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                 else { get_arms.push("  %v$i = load ptr, ptr %c$i, align $pal\n  %w$i = ptrtoint ptr %v$i to i64\n  ret i64 %w$i\n") }
             } else if c.width == 4 {
                 get_arms.push("  %v$i = load i32, ptr %c$i, align 4\n  %w$i = zext i32 %v$i to i64\n  ret i64 %w$i\n")
+            } else if rt_word_is_inverted(mode, target, c.symbol) {
+                get_arms.push("  %x$i = load i64, ptr %c$i, align 8\n  %v$i = xor i64 %x$i, -1\n  ret i64 %v$i\n")
             } else {
                 get_arms.push("  %v$i = load i64, ptr %c$i, align 8\n  ret i64 %v$i\n")
             }
@@ -316,6 +318,8 @@ priv fn push_state_helpers(mut out: str, link: str, cells: Vec<StateCell>, opts:
                     else { set_arms.push("  %n$i = inttoptr i64 %value to ptr\n  store ptr %n$i, ptr %c$i, align $pal\n") }
                 } else if c.width == 4 {
                     set_arms.push("  %n$i = trunc i64 %value to i32\n  store i32 %n$i, ptr %c$i, align 4\n")
+                } else if rt_word_is_inverted(mode, target, c.symbol) {
+                    set_arms.push("  %x$i = xor i64 %value, -1\n  store i64 %x$i, ptr %c$i, align 8\n")
                 } else {
                     set_arms.push("  store i64 %value, ptr %c$i, align 8\n")
                 }

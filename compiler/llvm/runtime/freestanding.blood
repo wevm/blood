@@ -108,7 +108,7 @@ priv fn freestanding_rt_ir(rt: RtInput, target: LlvmTarget, pages: FreestandingP
     push_freestanding_allocator(mut out, target, link, host_exports, pages)
     push_freestanding_libc_primitives(mut out, link)
     push_freestanding_rtsys_stubs(mut out, link)
-    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, target)
+    push_state_helpers(mut out, link, state_cells(), StateHelperOptions { with_set: true, process: false, attach_arena: false }, rt.mode, target)
     out.push("\n")
     let trap_opts = RtTrapOptions {
         unchecked: rt.unchecked_bounds, library: false, ignore_site: false,

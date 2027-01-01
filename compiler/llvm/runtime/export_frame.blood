@@ -76,7 +76,7 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
     ], "\n"))
     out.push("  %f3 = getelementptr inbounds $ty, ptr %f, i64 0, i64 3\n  store i64 %wm, ptr %f3, align 8\n  %f4 = getelementptr inbounds $ty, ptr %f, i64 0, i64 4\n  store ptr %owned, ptr %f4, align $pal\n  store ptr %f, ptr %hp, align $pal\n$depth_bump  ret void\n}\n\n")
     out.push("define ${link}void @__blood_export_leave(ptr %f) #0 {\nentry:\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n  %prev = load ptr, ptr %f, align $pal\n  store ptr %prev, ptr %hp, align $pal\n$depth_drop${wasm_leave}  ret void\n}\n\n")
-    write_scope_unwind(mut out, link, target)
+    write_scope_unwind(mut out, link, rt_mode, target)
     ensure_in_trap_global(mut out)
     write_hot_unwind(mut out, link, target)
     write_mutex_unwind(mut out, link, target)
@@ -94,7 +94,7 @@ pub fn write_export_frame_runtime(mut out: str, link: str, mode: ExportFrameMode
     } else { "" }
     out.push("define ${link}void @__blood_export_unwind(ptr %jp) cold noinline #0 {\nentry:\n  call void @__blood_ctx_restore_unwind(ptr %jp)\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  %mdc = alloca i64, align 8\n  store i64 %md0, ptr %mdc, align 8\n${unwind_tc_set}${cont_save_clear}")
     out.push("next:\n  %f = load ptr, ptr %hp, align $pal\n  %none = icmp eq ptr %f, null\n  br i1 %none, label %unwind_caps, label %check\ncheck:\n  %f1 = getelementptr inbounds $ty, ptr %f, i64 0, i64 1\n  %fj = load ptr, ptr %f1, align $pal\n  %mine = icmp eq ptr %fj, %jp\n  br i1 %mine, label %pop, label %unwind_caps\n")
-    out.push(export_frame_pop_ir(ty, pal, mode, "next"))
+    out.push(export_frame_pop_ir(ty, pal, mode, target, "next"))
     out.push("unwind_caps:\n  call void @__blood_stack_cap_unwind(ptr %jp)\n${cont_write}${unwind_tc_clear}done:\n  %uitp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  store i8 0, ptr %uitp, align 1\n  ret void\n}\n\n")
     // Darwin per-frame Objective-C/C++ unwind helper invoked from `@__blood_export_personality`
     // during libunwind phase-2 cleanup, right before libunwind unwinds out of the wrapper (and
@@ -155,13 +155,13 @@ priv fn write_export_unwind_marked(mut out: str, fn_link: str, fn_name: str, ty:
     let cont_save_clear = export_cont_save_clear_ir(rt_mode, target, "%cwu_save", "next")
     let cont_write = export_cont_restore_from_ptr_ir(rt_mode, target, "ccr", "%cwu_save", "done")
     out.push("define ${fn_link}void @${fn_name}() cold noinline nounwind #0 {\nentry:\n  %mdc = alloca i64, align 8\n  %cwu_save = alloca i64, align 8\n  store i64 0, ptr %cwu_save, align 8\n  %itp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_in_trap)\n  %it_old = load i8, ptr %itp, align 1\n  %jpa = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_jmp)\n  %jp_old = load ptr, ptr %jpa, align $pal\n  store i8 1, ptr %itp, align 1\n  store ptr null, ptr %jpa, align $pal\n  %chp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_ctx_restore_head)\n  br label %cnext\ncnext:\n  %cn = load ptr, ptr %chp, align $pal\n  %cnone = icmp eq ptr %cn, null\n  br i1 %cnone, label %cdone, label %cpop\ncpop:\n  %cslp = getelementptr inbounds [4 x ptr], ptr %cn, i64 0, i64 1\n  %cslot = load ptr, ptr %cslp, align $pal\n  %cop = getelementptr inbounds [4 x ptr], ptr %cn, i64 0, i64 2\n  %cis_mask = icmp eq ptr %cslot, %cslp\n  br i1 %cis_mask, label %cpop_mask, label %cpop_other\ncpop_other:\n  %cjpp = getelementptr inbounds [4 x ptr], ptr %cn, i64 0, i64 3\n  %cis_cont = icmp eq ptr %cslot, %cjpp\n  br i1 %cis_cont, label %cpop_cont, label %cpop_slot\ncpop_cont:\n  %ccsp = getelementptr inbounds { [4 x ptr], i64 }, ptr %cn, i64 0, i32 1\n${cont_restore}cpop_slot:\n  %cold = load ptr, ptr %cop, align $pal\n  store ptr %cold, ptr %cslot, align $pal\n  %cprev = load ptr, ptr %cn, align $pal\n  store ptr %cprev, ptr %chp, align $pal\n  %is_mark = icmp eq ptr %cslot, %cop\n  br i1 %is_mark, label %cmark, label %cnext\ncpop_mask:\n${mask_restore}cpop_madv:\n  %cmprev = load ptr, ptr %cn, align $pal\n  store ptr %cmprev, ptr %chp, align $pal\n  br label %cnext\ncmark:\n  %cscp = getelementptr inbounds [5 x ptr], ptr %cn, i64 0, i64 4\n  %csc = load ptr, ptr %cscp, align $pal\n  br label %cdone\ncdone:\n  %target_f = phi ptr [ null, %cnext ], [ %cold, %cmark ]\n  %sc_stop = phi ptr [ null, %cnext ], [ %csc, %cmark ]\n  %no_target = icmp eq ptr %target_f, null\n  br i1 %no_target, label %done, label %init\ninit:\n  %hp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_export_frame)\n${depth}  %md0 = load i64, ptr %mdw, align 8\n  store i64 %md0, ptr %mdc, align 8\n${cont_save_clear}next:\n  %f = load ptr, ptr %hp, align $pal\n  %none = icmp eq ptr %f, null\n  br i1 %none, label %unwind_caps, label %pop\n")
-    out.push(export_frame_pop_ir(ty, pal, mode, "after_pop"))
+    out.push(export_frame_pop_ir(ty, pal, mode, target, "after_pop"))
     out.push("after_pop:\n  %hit = icmp eq ptr %f, %target_f\n  br i1 %hit, label %unwind_caps, label %next\nunwind_caps:\n  call void @__blood_stack_cap_unwind_to(ptr %sc_stop)\n${cont_write}done:\n  store ptr %jp_old, ptr %jpa, align $pal\n  store i8 %it_old, ptr %itp, align 1\n  ret void\n}\n\n")
 }
 
 /// Shared `pop:`..`rewind:` frame-teardown block for `@__blood_export_unwind` and
 /// `@__blood_export_unwind_frame`; caller emits `done:` (and any intermediate label).
-priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: str) -> str {
+priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, target: LlvmTarget, next_lbl: str) -> str {
     let out = std.text.join([
         "pop:",
         "  %r11s = getelementptr inbounds $ty, ptr %f, i64 0, i64 11",
@@ -193,6 +193,20 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
             // outer value saved in slot 7) and unwind any armed TLS_CONTRACT_STEPS (slot 9,
             // bitwise-inverted pre-contract count) without refunding steps consumed inside the
             // popped frame: umin(uadd_sat(eff_sl, sr_cur), saved_sl).
+            let inverted = mode is ExportFrameMode.Embedded && rt_budget_is_inverted(RtMode.Library, target)
+            let (rs, rc, rv): (str, str, str) = if inverted {
+                (
+                    "  %rsx$k = load i64, ptr %r$k, align 8\n  %rs$k = xor i64 %rsx$k, -1",
+                    "  %rcx$k = load i64, ptr %ra$k, align 8\n  %rc$k = xor i64 %rcx$k, -1",
+                    "  %rvx$k = xor i64 %rv$k, -1\n  store i64 %rvx$k, ptr %ra$k, align 8",
+                )
+            } else {
+                (
+                    "  %rs$k = load i64, ptr %r$k, align 8",
+                    "  %rc$k = load i64, ptr %ra$k, align 8",
+                    "  store i64 %rv$k, ptr %ra$k, align 8",
+                )
+            }
             out.push(std.text.join([
                 "  %r9 = getelementptr inbounds $ty, ptr %f, i64 0, i64 9",
                 "  %cs_saved = load i64, ptr %r9, align 8",
@@ -204,8 +218,8 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
                 "  %sr_w = getelementptr inbounds [64 x i64], ptr %mdp, i64 0, i64 ${sr_w}",
                 "  %sr_cur = load i64, ptr %sr_w, align 8",
                 "  store i64 %sr_saved, ptr %sr_w, align 8",
-                "  %rs$k = load i64, ptr %r$k, align 8",
-                "  %rc$k = load i64, ptr %ra$k, align 8",
+                rs,
+                rc,
                 "  %cs_arm = icmp ne i64 %cs_cur, 0",
                 "  %cs_dec = xor i64 %cs_cur, -1",
                 "  %reff$k = select i1 %cs_arm, i64 %cs_dec, i64 %rc$k",
@@ -214,7 +228,7 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
                 "  %rcand$k = select i1 %rov$k, i64 -1, i64 %rsum$k",
                 "  %rlt$k = icmp ult i64 %rcand$k, %rs$k",
                 "  %rv$k = select i1 %rlt$k, i64 %rcand$k, i64 %rs$k",
-                "  store i64 %rv$k, ptr %ra$k, align 8",
+                rv,
                 "",
             ], "\n"))
         } else {
@@ -249,19 +263,19 @@ priv fn export_frame_pop_ir(ty: str, pal: u64, mode: ExportFrameMode, next_lbl: 
 priv fn write_stack_cap_unwind(mut out: str, link: str, rt_mode: RtMode, target: LlvmTarget) {
     let pw = target_ptr_width(target)
     push_rt_global_def(mut out, rt_mode, target, link, "@__blood_stack_cap_head", "null")
-    write_stack_cap_unwind_fn(mut out, "@__blood_stack_cap_unwind", "ptr %jp", false, pw)
+    write_stack_cap_unwind_fn(mut out, "@__blood_stack_cap_unwind", "ptr %jp", false, pw, rt_no_budget_word(rt_mode, target))
     if target_is_darwin(target) {
-        write_stack_cap_unwind_fn(mut out, "@__blood_stack_cap_unwind_to", "ptr %stop", true, pw)
+        write_stack_cap_unwind_fn(mut out, "@__blood_stack_cap_unwind_to", "ptr %stop", true, pw, rt_no_budget_word(rt_mode, target))
     }
 }
 
-priv fn write_stack_cap_unwind_fn(mut out: str, name: str, param: str, by_stop: bool, pw: PtrWidth) {
+priv fn write_stack_cap_unwind_fn(mut out: str, name: str, param: str, by_stop: bool, pw: PtrWidth, off: str) {
     let pal = ptr_bytes(pw)
     let szt: str = if pw is PtrWidth.B32 { "i32" } else { "i64" }
     let nty = STACK_CAP_NODE_TY
     let chk0: str = if by_stop { "  %mine0 = icmp ne ptr %n0, %stop\n" } else { "  %njp0 = getelementptr inbounds ${nty}, ptr %n0, i64 0, i32 3\n  %nj0 = load ptr, ptr %njp0, align ${pal}\n  %mine0 = icmp eq ptr %nj0, %jp\n" }
     let chk: str = if by_stop { "  %mine = icmp ne ptr %n, %stop\n" } else { "  %njp = getelementptr inbounds ${nty}, ptr %n, i64 0, i32 3\n  %nj = load ptr, ptr %njp, align ${pal}\n  %mine = icmp eq ptr %nj, %jp\n" }
-    let susp = unwind_budget_suspend_ir("")
+    let susp = unwind_budget_suspend_ir("", off)
     let rest = unwind_budget_restore_ir("")
     out.push(std.text.join([
         "",
@@ -374,12 +388,13 @@ priv fn write_ctx_restore_unwind(mut out: str, link: str, rt_mode: RtMode, targe
 /// cannot re-trap inside teardown before `@__blood_export_unwind` monotonically restores the
 /// popped frame's step budget (using `TLS_STEPS_RESERVE` in slot 7 and `TLS_CONTRACT_STEPS` in
 /// slot 9) and saved deadlines. Host and `--dylib` must share `blood.hot_state_abi.v18`.
-priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
+priv fn write_scope_unwind(mut out: str, link: str, rt_mode: RtMode, target: LlvmTarget) {
     ensure_rt_decl(mut out, "@llvm.trap", DECL_TRAP)
     let pal = ptr_bytes(target_ptr_width(target))
     let is_inline = target_is_wasm(target) || pal == 4
+    let off = rt_no_budget_word(rt_mode, target)
     let (call_pre, call_post) = if is_inline {
-        (unwind_budget_suspend_ir("cl_"), unwind_budget_restore_ir("cl_"))
+        (unwind_budget_suspend_ir("cl_", off), unwind_budget_restore_ir("cl_"))
     } else { ("", "") }
     let walk = std.text.join([
         "  %sp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_active_scope)",
@@ -412,7 +427,7 @@ priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
         out.push("${hdr}\nentry:\n${body}")
         return
     }
-    let susp = unwind_budget_suspend_ir("")
+    let susp = unwind_budget_suspend_ir("", off)
     let rest = unwind_budget_restore_ir("")
     let dispatch = std.text.join([
         "define ${link}void @__blood_scope_unwind(ptr %stop) cold noinline #0 {",
@@ -459,19 +474,20 @@ priv fn write_scope_unwind(mut out: str, link: str, target: LlvmTarget) {
     }
 }
 
-/// Saves and disarms step, heap, and copy budgets (`-1`) across trap-unwind teardown callbacks.
-priv fn unwind_budget_suspend_ir(prefix: str) -> str {
+/// Saves and disarms step, heap, and copy budgets across trap-unwind teardown callbacks. `off` is the
+/// stored form of a word without a limit ([[rt_no_budget_word]]).
+priv fn unwind_budget_suspend_ir(prefix: str, off: str) -> str {
     let sl = STEPS_LEFT_GLOBAL
     std.text.join([
         "  %${prefix}slp = call ptr @llvm.threadlocal.address.p0(ptr @${sl})",
         "  %${prefix}sl_old = load i64, ptr %${prefix}slp, align 8",
-        "  store i64 -1, ptr %${prefix}slp, align 8",
+        "  store i64 ${off}, ptr %${prefix}slp, align 8",
         "  %${prefix}hdp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_heap_deadline)",
         "  %${prefix}hd_old = load i64, ptr %${prefix}hdp, align 8",
-        "  store i64 -1, ptr %${prefix}hdp, align 8",
+        "  store i64 ${off}, ptr %${prefix}hdp, align 8",
         "  %${prefix}cdp = call ptr @llvm.threadlocal.address.p0(ptr @__blood_copy_deadline)",
         "  %${prefix}cd_old = load i64, ptr %${prefix}cdp, align 8",
-        "  store i64 -1, ptr %${prefix}cdp, align 8",
+        "  store i64 ${off}, ptr %${prefix}cdp, align 8",
         "",
     ], "\n")
 }

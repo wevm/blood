@@ -51,6 +51,8 @@ priv fn state_cell_get(mut out: str, mut fe: FnEmitter, cell: StateCell, dst: u3
         emit_ir2(mut out, fe, "  %scv_~n = load ptr, ptr ~0, align ~p\n  ~1 = ptrtoint ptr %scv_~n to i64\n", n, p, d)
     } else if cell.width == 4 {
         emit_ir2(mut out, fe, "  %scv_~n = load i32, ptr ~0, align 4\n  ~1 = zext i32 %scv_~n to i64\n", n, p, d)
+    } else if rt_word_is_inverted(fe.rt_mode, fe.target, cell.symbol) {
+        emit_ir2(mut out, fe, "  %scv_~n = load i64, ptr ~0, align 8\n  ~1 = xor i64 %scv_~n, -1\n", n, p, d)
     } else {
         emit_ir2(mut out, fe, "  ~1 = load i64, ptr ~0, align 8\n", n, p, d)
     }
@@ -96,6 +98,8 @@ priv fn state_cell_set(mut out: str, mut fe: FnEmitter, cell: StateCell, val: u3
         }
     } else if cell.width == 4 {
         emit_ir2(mut out, fe, "  %scv_~n = trunc i64 ~0 to i32\n  store i32 %scv_~n, ptr ~1, align 4\n", n, v, p)
+    } else if rt_word_is_inverted(rt_mode, target, cell.symbol) {
+        emit_ir2(mut out, fe, "  %scv_~n = xor i64 ~0, -1\n  store i64 %scv_~n, ptr ~1, align 8\n", n, v, p)
     } else {
         emit_ir2(mut out, fe, "  store i64 ~0, ptr ~1, align 8\n", n, v, p)
     }

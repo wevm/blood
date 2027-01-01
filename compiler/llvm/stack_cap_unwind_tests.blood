@@ -616,7 +616,7 @@ test "export-frame ABI and rt_input_key domains stay in lockstep" {
 /// Asserts that step, heap, and copy budgets are resolved, saved, and disarmed (`-1`) after
 /// `start_pat` and before `call_pat`, then restored after `call_pat` and before `end_pat`.
 priv fn assert_unwind_budget_guard(
-    fn_ir: str, prefix: str, start_pat: str, call_pat: str, end_pat: str,
+    fn_ir: str, prefix: str, start_pat: str, call_pat: str, end_pat: str, off: view str = "-1",
 ) fails { std.NotFound } {
     let p_start = fn_ir.find(start_pat)?
     let p_call = fn_ir.find(call_pat)?
@@ -633,7 +633,7 @@ priv fn assert_unwind_budget_guard(
             "${ptr_reg} = call ptr @llvm.threadlocal.address.p0(ptr @${global})",
         )?
         let p_load = fn_ir.find("${old_reg} = load i64, ptr ${ptr_reg}, align 8")?
-        let p_disarm = fn_ir.find("store i64 -1, ptr ${ptr_reg}, align 8")?
+        let p_disarm = fn_ir.find("store i64 ${off}, ptr ${ptr_reg}, align 8")?
         let p_restore = fn_ir.find("store i64 ${old_reg}, ptr ${ptr_reg}, align 8")?
         assert p_start < p_addr && p_addr < p_load && p_load < p_disarm && p_disarm < p_call
         assert p_call < p_restore && p_restore < p_end
@@ -653,6 +653,8 @@ test "scope unwind suspends @__blood_steps_left to -1 and restores it across @__
     ] {
         let is_wasi = triple == "wasm32-wasip1"
         for (mode, vis) in [(RtMode.Library, "hidden "), (RtMode.HostExport, "")] {
+            // A Darwin library keeps the words inverted ([[rt_budget_is_inverted]]).
+            let off: str = if mode is RtMode.Library && triple == "aarch64-apple-darwin" { "0" } else { "-1" }
             let rt_ir = unit_rt_ir(RtInput { target: triple.clone(), arena_capacity_bytes: 65536, unchecked_bounds: false, mode })?
             let ent = ltf_extract_fn(rt_ir, "define ${vis}void @__blood_export_enter(")
             let lv = ltf_extract_fn(rt_ir, "define ${vis}void @__blood_export_leave(")
@@ -663,17 +665,17 @@ test "scope unwind suspends @__blood_steps_left to -1 and restores it across @__
             assert uw_sr.contains("add i64 %reff6, %sr_cur") && !uw_sr.contains("%sr_diff")
             let su = ltf_extract_fn(rt_ir, "define ${vis}void @__blood_scope_unwind(ptr %stop)")
             let cap_uw = ltf_extract_fn(rt_ir, "define internal void @__blood_stack_cap_unwind(")
-            assert cap_uw.contains("store i64 -1, ptr %hdp, align 8")
-            assert cap_uw.contains("store i64 -1, ptr %cdp, align 8")
+            assert cap_uw.contains("store i64 ${off}, ptr %hdp, align 8")
+            assert cap_uw.contains("store i64 ${off}, ptr %cdp, align 8")
             assert cap_uw.contains("store i64 %hd_old, ptr %hdp, align 8")
             assert cap_uw.contains("store i64 %cd_old, ptr %cdp, align 8")
             if is_wasi {
                 assert !su.contains("@blood_rt_scope_unwind")
                 let cl_call = "call fastcc i8 %cl_fp(ptr %cl_ep)"
-                assert_unwind_budget_guard(su, "cl_", "cl_call:", cl_call, "br label %cl_adv")?
+                assert_unwind_budget_guard(su, "cl_", "cl_call:", cl_call, "br label %cl_adv", off)?
             } else {
                 let rt_call = "call void @blood_rt_scope_unwind(i64 %stop_i)"
-                assert_unwind_budget_guard(su, "", "entry:", rt_call, "ret void")?
+                assert_unwind_budget_guard(su, "", "entry:", rt_call, "ret void", off)?
                 let p_su_call = uw_sr.find("call void @__blood_scope_unwind(ptr %stop_p)")?
                 let p_frame_sl = uw_sr.find("ptr @${STEPS_LEFT_GLOBAL})")?
                 assert p_su_call < p_frame_sl
