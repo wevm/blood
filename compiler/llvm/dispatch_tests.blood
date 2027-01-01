@@ -3,7 +3,7 @@
 namespace compiler
 
 @derive(Copy)
-priv enum DspShape { Interp, CondLoop, WordDiscr, OuterRead, StuckTail }
+priv enum DspShape { Interp, CondLoop, WordDiscr, OuterRead, StuckTail, TailAdd }
 
 priv fn dsp_const(dst: u32, bits: u64) -> BirInst { quiet_inst(.Const { dst, value: .Scalar { scalar: .U8, bits } }) }
 
@@ -11,7 +11,8 @@ priv fn dsp_const(dst: u32, bits: u64) -> BirInst { quiet_inst(.Const { dst, val
 /// `arms` arms, plus one arm that returns. Every arm jumps to a shared latch, as after a `match`.
 /// `CondLoop` leaves the loop on a parameter, and `WordDiscr` switches on a `u64`. The first two arms
 /// of `OuterRead` and `StuckTail` share a tail of their own: one stores a register the entry block
-/// defined, the other holds a black box, which a copy may not repeat.
+/// defined, the other holds a black box, which a copy may not repeat. The first arm of `TailAdd`
+/// returns `run(1, go) + 1`.
 priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
     let m = empty_module()
     m.refs = [tcallee(0x7F01)]
@@ -44,6 +45,14 @@ priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
     ]
     for i in 0..arms {
         reg_types.push(0)
+        if shape is .TailAdd && i == 0 {
+            let args: Vec<BirCallArg> = [.ByValue { reg: 5, convention: .Read }, .ByValue { reg: outer, convention: .Read }]
+            blocks.push(quiet_block(first_arm, [
+                dsp_const(5, 1), jt_load(outer, 1), quiet_inst(.Call { dst: outer + 1, callee: 0, args }),
+                quiet_inst(.Binary { dst: outer + 2, operand_ty: 0, op: .IntAddChecked, lhs: outer + 1, rhs: 5 }),
+            ], .Return { value: outer + 2, origin: .None }))
+            continue
+        }
         blocks.push(quiet_block(first_arm + i, [dsp_const(5 + i, i.to_u64() * 3 + 1), jt_store(0, 5 + i)], .Jump { target: if split && i < 2 { tail } else { latch } }))
     }
     blocks.push(quiet_block(latch, [], .Jump { target: 1 }))
@@ -52,6 +61,7 @@ priv fn dsp_module(shape: DspShape, arms: u32) -> BirModule {
         let op = if shape is .OuterRead { jt_store(0, outer) } else { quiet_inst(.BlackBox { dst: outer + 1, ty: 0, src: outer }) }
         blocks.push(quiet_block(tail, [op], .Jump { target: latch }))
     }
+    if shape is .TailAdd { reg_types.append_cloned([1u32, 0, 0]) }
     jt_wrap_fn(m, params, slots, reg_types, blocks)
 }
 
@@ -88,6 +98,20 @@ test "dispatch: a tail two arms share takes no other arm's jump" {
             let asm = simd_compile_asm(cc, "dispatch-tail", DSP_LINUX, ["-O3"], ir)?
             assert std.text.count(asm, "jmpq\t*") >= 11
         }
+    }
+}
+
+test "dispatch: the overflow twin of a tail add keeps a plain switch" {
+    let ir = dsp_unit_for(.TailAdd, 12, DSP_LINUX)?
+    assert ir.contains(".tre_ovf(")
+    // The table holds the blocks of the function itself, so only that body jumps through it.
+    assert std.text.count(ir, " = internal unnamed_addr constant [256 x ptr] [") == 1
+    assert std.text.count(ir, "indirectbr ") == 1
+    assert std.text.count(ir, "switch ") == 1
+    provide { std.os.Libc } {
+        let cc = ir_judge_cc()
+        assert cc.len > 0
+        ir_judge(cc, "dispatch_tail_add", ir)?
     }
 }
 

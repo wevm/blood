@@ -172,8 +172,11 @@ pub const ROOT_PERF_SELF_FDS: u64 = 64u64;
 /// High 32 bits of the lazily allocated `ProfRetain` counter block pointer (`u32`, high half of
 /// [[ROOT_PERF_SELF_FDS]], written once before `PROF_CTL_RETAIN` is set in [[ROOT_PROF_CTL]]).
 pub const ROOT_PROF_RETAIN_HI: u64 = 68u64;
-/// Page-guarded heap latch (`u32`; high `u32` at `+4` is unused).
+/// Page-guarded heap latch (`u32`; its high `u32` holds [[ROOT_STARTUP_USED]]).
 pub const ROOT_GUARD_STATE: u64 = 72u64;
+/// The bytes handed out from the startup region at [[ROOT_STARTUP_BASE]] (`u32`, high half of
+/// [[ROOT_GUARD_STATE]], `std/rt/buf.blood`, Linux).
+priv const ROOT_STARTUP_USED: u64 = 76
 pub const ROOT_GUARD_BASE: u64 = 80u64;
 pub const ROOT_GUARD_PAGES: u64 = 88u64;
 pub const ROOT_GUARD_META: u64 = 96u64;
@@ -204,7 +207,7 @@ pub const ROOT_PROF_SITES: u64 = 184u64;
 /// Line 3: `CStr.from_str`'s page-guarded reservation (`std/rt/cstr.blood`; unused high `u32`
 /// holds [[ROOT_COMPILER_WARN_ONCE]]), `blood run`'s pending `SIGTERM` latch
 /// ([[ROOT_RUN_SIG_PENDING]]), [[ROOT_LIBLLVM_STATE_LO]], [[ROOT_PROCESS_OWNED]],
-/// and the startup region ([[ROOT_STARTUP_USED]], [[ROOT_STARTUP_BASE]]).
+/// [[ROOT_IMAGE_PINNED]], and the startup region's address ([[ROOT_STARTUP_BASE]]).
 pub const ROOT_CSTR_STATE: u64 = 192u64;
 /// Shared once-per-warning-kind-per-process compiler warning bitmask (`u32`, high half of
 /// [[ROOT_CSTR_STATE]]): bit 0 cache-directory fallback, bit 1 invalid cache env-var fallback
@@ -225,9 +228,15 @@ pub const ROOT_LIBLLVM_STATE_LO: u64 = 236u64;
 /// host, `0` in an embedded `staticlib`/`cdylib` and until init): host allocator tuning leaves
 /// the process's thresholds untouched while `0` (`std/rt/buf.blood`).
 pub const ROOT_PROCESS_OWNED: u64 = 240u64;
-/// The bytes handed out from the startup region (`u32`) and the region's address (`u64`)
-/// (`std/rt/buf.blood`, Linux).
-priv const ROOT_STARTUP_USED: u64 = 244
+/// Whether this image is pinned resident for the process lifetime (`u32`, `1` set by
+/// `@__blood_pin_image` in `compiler/llvm/ffi/cdylib_embed.blood` for non-Wasm `RtMode.Library`
+/// and by POSIX `@__blood_rt_init` for standalone `RtMode.Program` with `CrashImage.Local`; `0`
+/// in `HostExport`, `Shared`, `Resident`, the `dlopen`'d macOS dev dylib, and Windows/Wasm
+/// `Program` so a `--dylib` sharing its host's `RtRoot` or a dev dylib never treats itself as
+/// pinned).
+pub const ROOT_IMAGE_PINNED: u64 = 244
+/// The startup region's address (`u64`, `std/rt/buf.blood`, Linux); [[ROOT_STARTUP_USED]] counts
+/// the bytes handed out from it.
 priv const ROOT_STARTUP_BASE: u64 = 248
 /// Line 4: `std.hot`'s generational handle table and its `dladdr` probe (`std/hot.blood`). Its
 /// unused high `u32` (`+4`) holds [[ROOT_LINUX_PIDFD_STATE]] so `RtRoot` stays 1024 B.
