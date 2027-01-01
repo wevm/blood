@@ -14,6 +14,11 @@ priv const HOT_WASM_SLOTS: u64 = 1024u64;
 priv const HOT_SLOT_SHIFT: u64 = 6u64;
 priv const HOT_TABLE_BYTES: u64 = HOT_NATIVE_SLOTS * 64u64;
 priv const HOT_WASM_TABLE_BYTES: u64 = HOT_WASM_SLOTS * 64u64;
+/// One address for each segment that a `wasm32` table can grow to.
+priv const HOT_WASM_DIRECTORY_BYTES: u64 = HOT_MAX_SLOTS / HOT_WASM_SLOTS * 8u64;
+/// Header words of a grown `wasm32` table: the directory of its segments, and the lock that grows it.
+priv const HOT_DIRECTORY_OFF: u64 = 32u64;
+priv const HOT_GROW_LOCK_OFF: u64 = 40u64;
 priv const HOT_TABLE_ALIGN: u64 = 64u64;
 /// First allocatable slot index; slots `0..3` hold the header and pre-expanded round keys.
 /// `0` remains the empty-freelist and invalid-slot sentinel.
@@ -132,6 +137,62 @@ priv fn hot_zero_table(at: u64, bytes: u64) {
         rt_store_u64(at, i, 0u64)
         continue(i + 8u64)
     }
+}
+
+/// Where slot `slot` of the table at `tbase` lies. A native table is one run of slots. A `wasm32` table
+/// starts with [[HOT_WASM_SLOTS]] and grows by as many ([[hot_grow_table]]), so the later ones lie in
+/// segments of their own, whose addresses the directory in header word `[32]` holds.
+@inline(always) @overflow(wrap)
+priv fn hot_slot_entry(tbase: u64, slot: u64) -> u64 {
+    if std.os.target_os() != 3u8 || slot < HOT_WASM_SLOTS { return tbase + (slot << HOT_SLOT_SHIFT) }
+    let directory: u64 = rt_atomic_load_u64(tbase, HOT_DIRECTORY_OFF)
+    let segment: u64 = rt_atomic_load_u64(directory, (slot / HOT_WASM_SLOTS) << 3u64)
+    segment + ((slot % HOT_WASM_SLOTS) << HOT_SLOT_SHIFT)
+}
+
+/// The slot at `entry`, the inverse of [[hot_slot_entry]], or `0` for an address in no segment.
+@inline @overflow(wrap)
+priv fn hot_entry_slot(tbase: u64, entry: u64) -> u64 {
+    if std.os.target_os() != 3u8 || entry - tbase < HOT_WASM_TABLE_BYTES { return (entry - tbase) >> HOT_SLOT_SHIFT }
+    let segments: u64 = rt_atomic_load_u64(tbase, 0u64) / HOT_WASM_SLOTS
+    let directory: u64 = rt_atomic_load_u64(tbase, HOT_DIRECTORY_OFF)
+    loop (i: u64 = 1u64) {
+        if i >= segments { break 0u64 }
+        let off: u64 = entry - rt_atomic_load_u64(directory, i << 3u64)
+        if off < HOT_WASM_TABLE_BYTES { break i * HOT_WASM_SLOTS + (off >> HOT_SLOT_SHIFT) }
+        continue(i + 1u64)
+    }
+}
+
+/// Adds a segment of [[HOT_WASM_SLOTS]] slots to a full `wasm32` table and publishes the new capacity,
+/// or answers `false` at [[HOT_MAX_SLOTS]], without memory, and on a native target, whose table is
+/// reserved whole. Header word `[40]` holds off a second thread that finds the table full meanwhile.
+@cold @overflow(trap)
+priv fn hot_grow_table(tbase: u64, slots: u64) -> bool {
+    if std.os.target_os() != 3u8 { return false }
+    let lock_at: u64 = tbase + HOT_GROW_LOCK_OFF
+    loop {
+        let (_, won): (u32, bool) = std.rt.atomic_cas_at<u32>(
+            lock_at, 0u32, 1u32, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
+        )
+        if won { break }
+    }
+    defer std.rt.atomic_store_at<u32>(lock_at, 0u32, std.sync.Ordering.Release)
+    let now: u64 = rt_atomic_load_u64(tbase, 0u64)
+    if now != slots { return true }
+    if now >= HOT_MAX_SLOTS { return false }
+    let directory: u64 = rt_atomic_load_u64(tbase, HOT_DIRECTORY_OFF)
+    if directory == 0u64 {
+        directory = cell_alloc_aligned(HOT_WASM_DIRECTORY_BYTES, 8u64)
+        if directory == 0u64 { return false }
+        rt_atomic_store_u64(tbase, HOT_DIRECTORY_OFF, directory)
+    }
+    let segment: u64 = cell_alloc_aligned(HOT_WASM_TABLE_BYTES, HOT_TABLE_ALIGN)
+    if segment == 0u64 { return false }
+    hot_zero_table(segment, HOT_WASM_TABLE_BYTES)
+    rt_atomic_store_u64(directory, (now / HOT_WASM_SLOTS) << 3u64, segment)
+    rt_atomic_store_u64(tbase, 0u64, now + HOT_WASM_SLOTS)
+    true
 }
 
 /// The slot capacity published in reserved slot 0, or zero when the header is missing or corrupt.
@@ -308,8 +369,9 @@ priv fn hot_cache_lookup(tbase: u64, k0: u64, raw: u64) -> (u64, bool) {
 /// step-counted or interpreted execution.
 @cold @overflow(wrap)
 priv fn hot_cache_insert(tbase: u64, raw: u64, entry: u64, gen: u64) {
-    if tbase == 0u64 || raw == 0u64 || entry < tbase { return }
-    let slot: u64 = (entry - tbase) >> HOT_SLOT_SHIFT
+    if tbase == 0u64 || raw == 0u64 { return }
+    let slot: u64 = hot_entry_slot(tbase, entry)
+    if slot < HOT_FIRST_SLOT { return }
     let plain: u64 = (gen << HOT_GEN_SHIFT) | slot
     let masked: u64 = raw ^ hot_handle_mask(tbase, plain)
     let k0: u64 = std.rt.atomic_load_at<u64>(tbase + 16u64, std.sync.Ordering.Relaxed)
@@ -430,7 +492,7 @@ priv fn hot_draw_native_key() -> Option<(u64, u64)> {
 
 /// Creates the process-wide handle table exactly once: an anonymous 4 MiB `mmap` (65,536 slots)
 /// where the host has one, else — freestanding `wasm32`, where `mmap` answers `MAP_FAILED` — a
-/// zeroed 64 KiB aligned heap cell (1,024 slots). The capacity, the table's image seed and its
+/// zeroed 64 KiB aligned heap cell (1,024 slots), which [[hot_grow_table]] extends up to 65,536. The capacity, the table's image seed and its
 /// tag land in reserved slot 0 and the pre-expanded round keys in slots 1..2 before
 /// `ROOT_HOT_TBL_STATE` flips to ready.
 @overflow(trap)
@@ -528,7 +590,7 @@ priv fn hot_alloc_slot(tbase: u64) -> u64 {
         let slot: u64 = head & 0xFFFF_FFFFu64
         // 0 is the empty-freelist sentinel; 1..HOT_FIRST_SLOT are reserved header slots.
         if slot < HOT_FIRST_SLOT || slot >= slots { break 0u64 }
-        let entry: u64 = tbase + (slot << HOT_SLOT_SHIFT)
+        let entry: u64 = hot_slot_entry(tbase, slot)
         let next_slot: u64 = std.rt.atomic_load_at<u64>(entry + 48u64, std.sync.Ordering.Relaxed) & 0xFFFF_FFFFu64
         let next_head: u64 = std.u64.wrapping_add(head & 0xFFFF_FFFF_0000_0000u64, 0x1_0000_0000u64) | next_slot
         let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
@@ -540,7 +602,12 @@ priv fn hot_alloc_slot(tbase: u64) -> u64 {
     if popped != 0u64 { return popped }
     let bump_at: u64 = root_at(ROOT_HOT_TBL_BUMP)
     loop (cur: u64 = std.rt.atomic_load_at<u64>(bump_at, std.sync.Ordering.Acquire)) {
-        if cur < HOT_FIRST_SLOT || cur >= slots { break 0u64 }
+        if cur < HOT_FIRST_SLOT { break 0u64 }
+        if cur >= slots {
+            if !hot_grow_table(tbase, slots) { break 0u64 }
+            slots = hot_table_slots(tbase)
+            continue(std.rt.atomic_load_at<u64>(bump_at, std.sync.Ordering.Acquire))
+        }
         let (_, won): (u64, bool) = std.rt.atomic_cas_at<u64>(
             bump_at, cur, cur + 1u64, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire,
         )
@@ -552,7 +619,7 @@ priv fn hot_alloc_slot(tbase: u64) -> u64 {
 @inline @overflow(trap)
 priv fn hot_recycle_slot(tbase: u64, slot: u64) {
     if slot < HOT_FIRST_SLOT { return }
-    let entry: u64 = tbase + (slot << HOT_SLOT_SHIFT)
+    let entry: u64 = hot_slot_entry(tbase, slot)
     let free_at: u64 = root_at(ROOT_HOT_TBL_FREE)
     loop (head: u64 = std.rt.atomic_load_at<u64>(free_at, std.sync.Ordering.Acquire)) {
         std.rt.atomic_store_at<u64>(entry + 48u64, head & 0xFFFF_FFFFu64, std.sync.Ordering.Relaxed)
@@ -571,7 +638,7 @@ pub fn hot_slot_reserve() -> (u64, u64) {
     if tbase == 0u64 { return (0u64, 0u64) }
     let slot: u64 = hot_alloc_slot(tbase)
     if slot < HOT_FIRST_SLOT { return (0u64, 0u64) }
-    let entry: u64 = tbase + (slot << HOT_SLOT_SHIFT)
+    let entry: u64 = hot_slot_entry(tbase, slot)
     let prev_gen: u64 = std.rt.atomic_load_at<u64>(entry, std.sync.Ordering.Acquire) >> HOT_GEN_SHIFT
     let gen: u64 = if prev_gen == 0u64 { hot_table_seed(tbase) } else { prev_gen }
     // A retired slot never reaches the free list, so this refusal is unreachable; if one ever did,
@@ -589,7 +656,7 @@ pub fn hot_slot_publish(slot: u64, gen: u64, ptr: u64, size: u64, align: u64, bo
     let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_HOT_TBL_BASE), 0u64)
     let slots: u64 = hot_table_slots(tbase)
     if slot < HOT_FIRST_SLOT || slot >= slots { return 0u64 }
-    let entry: u64 = tbase + (slot << HOT_SLOT_SHIFT)
+    let entry: u64 = hot_slot_entry(tbase, slot)
     let (tag_lo, tag_hi) = box_tag
     let owner: u64 = if shared { HOT_OWNER_ANY } else { hot_self_tid() }
     let magic: u64 = if shared { HOT_SLOT_SHARED_MAGIC } else { HOT_SLOT_LIVE_MAGIC }
@@ -685,7 +752,7 @@ priv fn hot_claim_entry_cached(raw: u64) -> (u64, u64, u64) {
         return (HOT_CLAIM_INVALID, 0u64, 0u64)
     }
     let miss_tbase: u64 = if hit { 0u64 } else { tbase }
-    (tbase + (slot << HOT_SLOT_SHIFT), gen, miss_tbase)
+    (hot_slot_entry(tbase, slot), gen, miss_tbase)
 }
 
 /// Read-only wrapper around [[hot_claim_entry_cached]] for callers that never populate the cache.
@@ -1015,8 +1082,8 @@ pub fn hot_slot_finish_put(entry: u64, gen: u64) {
 pub fn hot_slot_release(entry: u64, gen: u64) {
     let tbase: u64 = rt_atomic_load_u64(root_at(ROOT_HOT_TBL_BASE), 0u64)
     let slots: u64 = hot_table_slots(tbase)
-    if slots == 0u64 || entry < tbase || !hot_gen_live(gen) { return }
-    let slot: u64 = (entry - tbase) >> HOT_SLOT_SHIFT
+    if slots == 0u64 || entry == 0u64 || !hot_gen_live(gen) { return }
+    let slot: u64 = hot_entry_slot(tbase, entry)
     if slot < HOT_FIRST_SLOT || slot >= slots { return }
     std.rt.atomic_store_at<u64>(entry + 8u64, 0u64, std.sync.Ordering.Relaxed)
     std.rt.atomic_store_at<u64>(entry + 16u64, 0u64, std.sync.Ordering.Relaxed)
