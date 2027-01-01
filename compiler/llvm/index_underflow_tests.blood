@@ -30,7 +30,7 @@ priv fn uf_holds_st(place: BirPlace, top: BirSlotKind) -> bool {
 
 /// The unit IR of `fn(st: [elem], sp: u64, [mut] top: u64) -> u64` over `ops`, which define `reg_types`
 /// registers and return `ret`. Slot 1 is `sp` and slot 2 is `top`.
-priv fn uf_ir(ops: Vec<BirOp>, ret: u32, elem_ty: u32 = 1, top: BirSlotKind = .Local, target: str = "x86_64-unknown-linux-gnu", st: u32 = 2) -> str fails { Malformed, BodyGap } {
+priv fn uf_ir(ops: Vec<BirOp>, ret: u32, elem_ty: u32 = 1, top: BirSlotKind = .Local, target: str = "x86_64-unknown-linux-gnu", st: u32 = 2, trap: TrapMode = .Blame) -> str fails { Malformed, BodyGap } {
     let m = unit_empty_module()
     m.refs = [tcallee(0x7F01)]
     m.types = [BirTypeNode.Unit, ty_scalar(BirScalar.U64), BirTypeNode.Slice { elem: elem_ty }, BirTypeNode.Array { elem: 1, len: 4 }, ty_buf(1)]
@@ -65,7 +65,7 @@ priv fn uf_ir(ops: Vec<BirOp>, ret: u32, elem_ty: u32 = 1, top: BirSlotKind = .L
     let f = ir_probe_fn(0, params, slots, 1, regs, insts, ret)
     m.functions = [BirFunctionEntry { def: 0, function: f }]
     let wire = BirWire { target: target.clone(), entry_abi: EntryAbi.Program, arena_capacity_bytes: 65536, unchecked_bounds: false, module: m, library: Option.None }
-    emit_fn_unit(ir_probe_unit(wire, [])?)?
+    emit_fn_unit(UnitInput { trap, ..ir_probe_unit(wire, [])? })?
 }
 
 /// Whether the subtraction kept a guard of its own.
@@ -115,6 +115,9 @@ test "a Wasm unit asks for the underflow through one cold call that takes the wr
     let rt = str.with_capacity(65536)
     push_freestanding_traps_and_fail(mut rt, LlvmTarget.Wasm32Unknown, "", RtTrapOptions { unchecked: false, library: false, ignore_site: false })
     assert rt.contains("%wrapped = icmp uge i64 %idx, %min\n")
+    // `--trap abort` has no such handler, so the body traps in place.
+    let aborted = uf_ir([load_reg(0, 1), const_u64(1, 3), uf_sub(2, 0, 1), uf_read(3, 2, 1, .Checked)], 3, 1, .Local, "wasm32-unknown-unknown", 2, .Abort)?
+    assert aborted.contains("  %uf_") && !aborted.contains("call void @__blood_trap_")
 }
 
 test "a subtraction keeps its guard when the bounds check could pass or something could run first" {

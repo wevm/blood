@@ -125,7 +125,7 @@ pub fn settle_owed_underflow(mut out: str, mut fe: FnEmitter, idx: str) {
     let (at, debug) = (fe.at, fe.debug)
     fe.at = owed.at
     fe.debug = owed.debug
-    if fe_compacts_wasm_traps(fe) {
+    if fe_compacts_wasm_traps(fe) && !fe_aborts_traps(fe) {
         // A call that takes the difference keeps `lhs` out of a Wasm local on the hot path.
         let origin: Option<u32> = match fe.at { .Some(value) => value.origin, .None => .None }
         let (fn_id, expr_word) = intern_wasm_underflow_trap(mut fe.traps, fe_blame_sym(fe), origin)
