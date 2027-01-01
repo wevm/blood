@@ -523,7 +523,7 @@ pub fn rt_bounds_trap_idx(mut out: str, mut fe: FnEmitter, idx: str, len: str) {
     }
     settle_owed_underflow(mut out, mut fe, idx)
     if fe_aborts_traps(fe) {
-        emit_ir0(mut out, fe, SIGNAL_TRAP_IR, 0)
+        push_abort_trap(mut out, mut fe)
     } else if fe.ptr_width is PtrWidth.B32 {
         rt_bounds_trap(mut out, mut fe)
     } else {
