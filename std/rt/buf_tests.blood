@@ -1470,6 +1470,9 @@ priv fn rt_buf_test_mt_latch() {
     assert (got & SAN_LATCH_MT.to_u64()) == 0u64
     assert tls_get(TLS_FLAGS) == (san & SAN_LATCH_MASK)
     assert std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) == (san.to_u32() | SAN_LATCH_MT)
+    // Startup leaves the limit unread, and the first reader latches it.
+    assert std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire) == POOL_LIMIT_UNREAD
+    assert pool_limit() == exec_limit
     let published: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
     assert published == exec_limit
     assert published != sentinel
@@ -2363,7 +2366,7 @@ test "rt_sanitize_init sets SAN_LATCH_MT on inherit, parks on SAN_LATCH_BUSY unt
         assert std.rt.atomic_load_at<u32>(root_at(ROOT_SAN_ONCE), std.sync.Ordering.Acquire) == (san.to_u32() | SAN_LATCH_MT)
         if pool_state() == 0u32 {
             let want_limit: u64 = pool_env_limit_mt()
-            assert std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire) == want_limit
+            assert pool_limit() == want_limit
         }
     }
     std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), saved_pool_limit, std.sync.Ordering.Release)

@@ -875,7 +875,8 @@ priv fn ios_reach_probe_inner() -> u64 {
     let i = rt_sanitize_flags()
     let j = guard_ensure()
     let k = if rt_prof_enable_counters() { 1u64 } else { 0u64 }
-    a + b + c + d + e + f + g + h + i + j + k
+    let l = pool_limit()
+    a + b + c + d + e + f + g + h + i + j + k + l
 }
 
 pub fn std.ios_reach_probe.run() -> u64 {
@@ -1147,7 +1148,11 @@ test "iOS target reach: prunes guard env, lockdep, and trim dlsym while keeping 
         let san_mac = collect_target_reach(prog, labels, san_i, mac)?
         assert san_mac.units.contains("std.rt.sanitize_word")
         assert san_mac.units.contains("std.rt.rt_prof_init_env_with")
-        assert san_mac.units.contains("std.rt.pool_env_limit_mt")
+        // A pool's start reads the limit, so a library without tasks never reads the environment.
+        assert !san_mac.units.contains("std.rt.pool_env_limit_mt")
+        let limit_i = find_real_unit(prog, labels, "std.rt.pool_limit") ?? fail NotFound {}
+        let limit_mac = collect_target_reach(prog, labels, limit_i, mac)?
+        assert limit_mac.units.contains("std.rt.pool_env_limit_mt")
         assert san_mac.units.contains("std.rt.guard_knobs_word")
         assert !san_mac.units.contains("std.rt.rt_sanitize_publish_apple_app")
 

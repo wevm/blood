@@ -108,7 +108,7 @@ test "the pool starts once, sized from the CPUs this process may use, and keeps 
     assert first.len() == 8u64 && first[7] == 49u64
     let width = pool_width()
     let cpus = cpu_count()
-    let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire)
+    let limit = pool_limit()
     let max_width = std.num.min(pool_base_want(cpus, limit), pool_carrier_cap(cpus))
     assert width >= 1 && width <= max_width
     if pool_state() == POOL_RUNNING {
@@ -3113,7 +3113,7 @@ test "OffPoolTasks worker with stale slot-0 tid returns POOL_SLOTS and never tou
 
     if !std.os.linux() && !(std.os.target() is .MacOs) { return }
     let _ = rt_sanitize_flags()
-    let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire)
+    let limit: u64 = pool_limit()
     let cpus_w = cpu_count()
     let (pids_w, q_cpus) = cgroup_limits(if limit == 0 { .PidsAndCpu } else { .PidsOnly })
     let budget_w = total_os_threads_max_for_pids(cpus_w, pids_w)

@@ -6079,7 +6079,7 @@ priv fn pool_wake_or_spawn_on(page: u64, tag: u32, try_spawn: bool) {
 @overflow(trap)
 priv fn pool_probe_host_limits() -> (u64, u64, u64, u64) needs { CgroupRead } {
     let cpus = cpu_count()
-    let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
+    let limit = pool_limit()
     let probe: CgroupProbe = if limit == 0 { .PidsAndCpu } else { .PidsOnly }
     let (pids, quota_cpus) = cgroup_limits_with(probe)
     let budget = total_os_threads_max_for_pids(cpus, pids)
@@ -6250,7 +6250,7 @@ pub fn pool_start_commit_with(
         provide { JobSys } { JobSys.run(init_hook.0, at) }
     } else {
         let parts: (u64, u64, u64) = rt_job_parts_fn(|| -> () {
-            let limit: u64 = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), std.sync.Ordering.Acquire);
+            let limit: u64 = pool_limit();
             pool_start_init_body(page, cpus, limit, quota_cpus, budget, cap, res_a)
         });
         let at: u64 = if parts.2 == 0u64 { 0u64 } else { parts.1 };

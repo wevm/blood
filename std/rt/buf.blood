@@ -1458,6 +1458,22 @@ priv fn pool_env_limit_mt() -> u64 {
     }
 }
 
+/// `ROOT_POOL_LIMIT` before [[pool_limit]] has read it on a multi-threaded host. No width reaches it.
+priv const POOL_LIMIT_UNREAD: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// The latched `BLOOD_THREADS`, `0` when unset. A multi-threaded host leaves it unread at startup,
+/// so a library that starts no pool never reads the process's environment. The first call reads
+/// it then: the kernel's initial `execve` string block never changes, so callers that race here
+/// store the same value. Every start of a pool comes through here before it reads the root.
+@overflow(trap)
+fn pool_limit() -> u64 {
+    let limit = std.rt.atomic_load_at<u64>(root_at(ROOT_POOL_LIMIT), .Acquire)
+    if limit != POOL_LIMIT_UNREAD { return limit }
+    let read = pool_env_limit_mt()
+    std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), read, .Release)
+    read
+}
+
 /// Whether the C string at `p` is exactly `want`.
 @overflow(trap)
 priv fn env_is(p: u64, want: str) -> bool { env_is_case(p, want, EnvCase.Exact) }
@@ -1658,7 +1674,8 @@ priv fn rt_sanitize_init() -> u64 {
             // `environ` / `_NSGetEnviron()` is never walked (safe even in `--cdylib` hosts calling
             // `setenv` concurrently): sanitizer/profiler/lockdep/guard knobs and
             // `atexit`/`atfork`/`mallopt` stay off and `SAN_LATCH_MT` is latched, while
-            // `BLOOD_THREADS` is read from the kernel's initial `execve` string block (never
+            // [[pool_limit]] reads `BLOOD_THREADS` when a pool starts, from the kernel's initial
+            // `execve` string block (never
             // mutated by `setenv`/`putenv`, so safe against concurrent foreign `setenv`)
             // (`/proc/self/environ` on Linux, `CTL_KERN`/`KERN_PROCARGS2` on macOS), masked to `0`
             // when `AT_SECURE`/`issetugid` is set and failing closed to `0` if unavailable. The busy
@@ -1673,7 +1690,7 @@ priv fn rt_sanitize_init() -> u64 {
                 let is_mt: bool = rt_load_u64(out_a, 24u64) != 0u64;
                 let asan: u64 = rt_load_u64(out_a, 32u64);
                 let env: u64 = if is_mt { 0u64 } else { rt_knob_env(rt_state_get(STATE_ENVIRON), rt_env_secure()) };
-                let limit: u64 = if is_mt { pool_env_limit_mt() } else { pool_env_limit(env) };
+                let limit: u64 = if is_mt { POOL_LIMIT_UNREAD } else { pool_env_limit(env) };
                 std.rt.atomic_store_at<u64>(root_at(ROOT_POOL_LIMIT), limit, std.sync.Ordering.Release);
                 if is_mt {
                     // Keep `SAN_LATCH_MT` on the published word so foreign-slab frees stay
