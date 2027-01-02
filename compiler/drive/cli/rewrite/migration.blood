@@ -15,7 +15,19 @@ priv fn migration_read_error_parts(err: MigrationReadError) -> (str, str) {
 }
 
 priv struct LoadedMigration { priv path: str, priv migration: blood.rewrite.Migration, priv identity: Option<std.sys.FileId> }
+
+/// One ordered planning segment executed in memory by `plan_rewrite_segments`.
+priv struct RewriteSegment {
+    priv loaded: Option<LoadedMigration>
+    priv passes: Vec<blood.rewrite.Pass>
+    priv retired_policy: RetiredPolicy = .Ignore
+}
+
 priv struct PlannedFile {
+    /// Completed sequential edit layers from earlier segments; each layer's offsets refer to the
+    /// prior layer's output, starting from the on-disk text.
+    priv prior_passes: Vec<Vec<blood.rewrite.SpanEdit>> = []
+    /// Planned `.Rename` edits for the active segment; offsets refer to post-`prior_passes` text.
     priv edits: Vec<blood.rewrite.SpanEdit> = []
     /// Planned `bytes-to-vec` edits; offsets refer to the post-`.Rename` text.
     priv bytes_to_vec_edits: Vec<blood.rewrite.SpanEdit> = []
@@ -28,6 +40,8 @@ priv struct PlannedFile {
     /// Verified `leading-dot` edits; offsets refer to post-`.Rename`, post-`bytes-to-vec`,
     /// post-`.Replace`, and post-`propagate-needs` text.
     priv leading_dot_edits: Vec<blood.rewrite.SpanEdit> = []
+    /// Unflushed `.Rename`/`.Note` notes for the active segment; offsets refer to
+    /// post-`prior_passes` text.
     priv notes: Vec<blood.rewrite.Migration.Note> = []
 }
 
@@ -51,6 +65,15 @@ priv struct BlockerSites {
     priv op_by_path: Map<str, u64>
     /// Empty by default so callers that omit it skip no post-stage faults.
     priv prior_outside_faults: Set<Vec<u8>> = Set.new()
+    /// Empty by default for callers without prior-segment overrides.
+    priv prior_disk: Map<str, PriorDiskLoc> = Map.new()
+}
+
+/// Pre-override on-disk text and reverse-ordered prior-segment edit layers for one overridden
+/// file, used to unshift blocked-segment blocker and note coordinates back to disk.
+priv struct PriorDiskLoc {
+    priv text: str
+    priv layers_rev: Vec<Vec<blood.rewrite.SpanEdit>>
 }
 
 /// Open `path` with `O_NOFOLLOW | O_NONBLOCK`, verify it is a regular UTF-8 file within
@@ -141,24 +164,24 @@ priv fn parse_migration_doc_bytes(
     .Ok((doc, text))
 }
 
-/// Whether `build_rewrite_plan` probes the post-`.Rename` snapshot for remaining retired external
-/// symbols before a downstream type-checked phase (`.Replace`, `propagate-needs`, or
-/// `leading-dot`) runs.
+/// Whether `build_rewrite_plan_for_segment` probes the post-`.Rename` snapshot for remaining
+/// retired external symbols before a downstream type-checked phase (`.Replace`, `propagate-needs`,
+/// or `leading-dot`) runs.
 @derive(Copy, Eq)
 priv enum RetiredProbe {
     Skip
     CheckRemaining
 }
 
-/// Whether `build_rewrite_plan` overlays already-removed external symbols when upgrading on a
-/// newer compiler (`blood rewrite --to`).
+/// Whether `build_rewrite_plan_for_segment` overlays already-removed external symbols when
+/// upgrading on a newer compiler (`blood rewrite --to`).
 @derive(Copy, Eq)
 priv enum RetiredPolicy {
     Ignore
     OverlayExternal { allow_absent_std_dest: bool, probe: RetiredProbe = .Skip }
 }
 
-/// Optional release-migration settings for `build_rewrite_plan` and `build_rewrite_plan_with_std`:
+/// Optional release-migration settings for `build_rewrite_plan_for_segment`:
 /// bundled hint directory, running compiler version, and ascending deferred migrations in
 /// `(eff_to, current_version]` used solely to overlay later-retired symbols.
 priv struct RewriteReleaseOptions {
@@ -383,6 +406,27 @@ priv fn is_live_service_op(probe: blood.ingest.Candidate, symbol: str) -> bool {
     probe.index.service_ops.get_view(sym.lineage) is .Some(ops) && ops.contains(leaf)
 }
 
+priv fn has_live_public_owner(probe: blood.ingest.Candidate, symbol: str) -> bool {
+    symbol_owner(symbol) is .Some(owner) && probe.find_public(owner) is .Some
+}
+
+/// Admit a local-member `.Blood` `.Rename` source as a miss-only fallback, requiring any surviving
+/// direct public owner to live in a local workspace file of `symbol`'s own matched package.
+priv fn allows_local_rename_fallback(
+    probe: blood.ingest.Candidate,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    pkgs: Vec<blood.PkgMeta>,
+    pkg_id: Option<blood.PackageId>,
+    symbol: str,
+) -> bool {
+    if symbol_owner(symbol) is .Some(owner) && probe.find_public(owner) is .Some(sym) {
+        let .Some(opath) = sym.owner_path else { return false }
+        if !digests.contains(opath) { return false }
+        if pkg_id != .Some(blood.ingest.pkg_id_of_path(pkgs, opath)) { return false }
+    }
+    probe.allows_fallback(symbol)
+}
+
 /// Identify absent `.Rename` sources and `.Note` symbols that can be safely overlaid in memory
 /// when `blood rewrite --to` runs on the newer compiler (whose `std-store`, updated locked
 /// `.Blood` dependencies, or synced local workspace copies of `.Blood` packages already removed
@@ -466,7 +510,10 @@ priv fn collect_retired_externals(
                 }
                 if !blocked && match_stub_origin(stub_origin, pkg_origin, ws_claimed.contains(ck)) is .Some(eff) {
                     let is_ext = pkg.is_external || (pkg.trust is .Std && frozen_origin is .Std)
-                    if is_ext || probe.allows_fallback(sig.symbol) {
+                    // Keep `old_sig` stub overlays unowned-only (replace stubs cover companions).
+                    if is_ext || (!has_live_public_owner(probe, sig.symbol)
+                        && probe.allows_fallback(sig.symbol))
+                    {
                         // Let an ad-hoc unscoped (`origin: .None`) stub share a local member's
                         // overlay with an explicit `origin: .Blood` rule instead of turning ambiguous.
                         if stub_origin is .None {
@@ -516,7 +563,12 @@ priv fn collect_retired_externals(
                         let (src_origin, is_local_blood): (Option<blood.rewrite.Migration.Origin>, bool) = match origin {
                             .None => (if is_ext { .Some(dest_origin) } else { .None }, false)
                             .Some(.Blood) => {
-                                let from_origin = symbol_pkg_origin(pkgs.view_of(), pkg_names, pkg_origins, from)
+                                let from_pkg = symbol_pkg_id(pkgs.view_of(), pkg_names, from)
+                                let from_origin: Option<blood.rewrite.Migration.Origin> =
+                                    match from_pkg {
+                                        .Some(id) => pkg_origins.get_cloned(id)
+                                        .None => .None
+                                    }
                                 let claimed = ws_claimed.contains(canon_symbol_key(from))
                                 let src: Option<RetiredBloodSource> = match (is_ext, dest_origin) {
                                     // Keep absent-source overlays for direct references (e.g. after
@@ -533,16 +585,19 @@ priv fn collect_retired_externals(
                                 match src {
                                     .Some(.External) => (.Some(.Blood), false)
                                     .Some(.LocalMember) => {
-                                        // Refuse shift renames into a live local target matched by another
-                                        // `.Rename` (or a skipped `.Blood` rename on `.Workspace`), and
-                                        // any surviving public ancestor.
+                                        // Refuse shift renames into a live local target matched by
+                                        // another `.Rename` (or a skipped `.Blood` rename on
+                                        // `.Workspace`), and unsafe surviving-owner members.
                                         let to_key = canon_symbol_key(to)
                                         let shifts = !is_ext && match dest_origin {
                                             .Workspace => ws_rename_from.contains(to_key)
                                             .Std => std_rename_from.contains(to_key)
                                             .Blood | .Git => false
                                         }
-                                        if shifts || !probe.allows_fallback(from) { (.None, false) } else { (.Some(.Blood), true) }
+                                        let ok = !shifts && allows_local_rename_fallback(
+                                            probe, digests, pkgs, from_pkg, from,
+                                        )
+                                        if ok { (.Some(.Blood), true) } else { (.None, false) }
                                     }
                                     .None => (.None, false)
                                 }
@@ -578,8 +633,11 @@ priv fn collect_retired_externals(
                 } else if origin is .Some(.Blood) {
                     let from_origin = symbol_pkg_origin(pkgs.view_of(), pkg_names, pkg_origins, symbol)
                     let claimed = ws_claimed.contains(ck)
+                    // Keep standalone `.Note` overlays unowned-only to avoid widening open-dot
+                    // notes on surviving owners (a paired `.Rename` still records the symbol).
                     if retired_blood_source(from_origin, claimed) is .Some(src)
-                        && (src is .External || probe.allows_fallback(symbol))
+                        && (src is .External || (!has_live_public_owner(probe, symbol)
+                            && probe.allows_fallback(symbol)))
                     {
                         if unscoped_stub_keys.remove(ck) && !ambiguous.contains(ck) {
                             origins.insert(ck.clone(), .Blood)
@@ -635,12 +693,19 @@ priv fn mark_deferred_ambiguous(mut acc: DeferredRetired, key: str) {
     let _ = acc.ambiguous.insert(key.clone())
 }
 
+@derive(Copy, Eq)
+priv enum DeferredStepKind {
+    Later { allow_absent_std_dest: bool }
+    Earlier { allow_absent_std_dest: bool }
+}
+
 priv fn record_deferred_entry(
     mut acc: DeferredRetired,
     name: str,
     origin: blood.rewrite.Migration.Origin,
     src: RetiredBloodSource,
     step_svc_ops: std.BTreeSet<str>,
+    kind: DeferredStepKind,
 ) {
     let ck = canon_symbol_key(name)
     if acc.ambiguous.contains(ck) { return }
@@ -655,8 +720,47 @@ priv fn record_deferred_entry(
     acc.spellings.insert(ck.clone(), name.clone())
     if is_svc_op {
         let _ = acc.live_service_ops.insert(ck)
-    } else if deferred_dest_of(origin, src) is .Some(dd) {
+    } else if kind is .Later && deferred_dest_of(origin, src) is .Some(dd) {
         acc.dests.insert(ck, dd)
+    }
+}
+
+/// Fold one deferred or sibling migration step into `acc`. Only `.Later` steps chain through and
+/// populate `acc.dests`; `.Earlier` steps contribute overlay-only symbols for still-referenced
+/// retired names without validating intermediate `.Rename` targets.
+priv fn fold_deferred_step(
+    mut acc: DeferredRetired,
+    step: blood.rewrite.Migration,
+    kind: DeferredStepKind,
+    probe: blood.ingest.Candidate,
+    digests: std.BTreeMap<str, blood_core.ContentDigest>,
+    pkgs: Vec<blood.PkgMeta>,
+    pkg_names: Map<blood.PackageId, str>,
+    pkg_origins: Map<blood.PackageId, blood.rewrite.Migration.Origin>,
+    frozen_origin: blood.rewrite.Migration.Origin,
+) {
+    let step_ret = match kind {
+        .Later { allow_absent_std_dest } => collect_retired_externals(
+            step, probe, digests, pkgs, pkg_names, pkg_origins, frozen_origin,
+            allow_absent_std_dest, .All, acc.dests,
+        )
+        .Earlier { allow_absent_std_dest } => collect_retired_externals(
+            step, probe, digests, pkgs, pkg_names, pkg_origins, frozen_origin,
+            allow_absent_std_dest, .All,
+        )
+    }
+    for ak in step_ret.ambiguous.to_vec_cloned() {
+        mark_deferred_ambiguous(mut acc, ak)
+    }
+    for name in step_ret.ext_names {
+        if step_ret.origins.get_cloned(canon_symbol_key(name)) is .Some(o) {
+            record_deferred_entry(mut acc, name, o, .External, step_ret.live_service_ops, kind)
+        }
+    }
+    for name in step_ret.local_names {
+        if step_ret.origins.get_cloned(canon_symbol_key(name)) is .Some(o) {
+            record_deferred_entry(mut acc, name, o, .LocalMember, step_ret.live_service_ops, kind)
+        }
     }
 }
 
@@ -674,26 +778,13 @@ priv fn collect_deferred_retired(
     frozen_origin: blood.rewrite.Migration.Origin,
 ) -> DeferredRetired {
     let acc = DeferredRetired {}
+    let kind = DeferredStepKind.Later { allow_absent_std_dest: false }
     loop (i: u64 = steps.len()) {
         if i == 0 { break }
         let idx = i - 1
-        let step_ret = collect_retired_externals(
-            steps[idx], probe, digests, pkgs, pkg_names, pkg_origins, frozen_origin,
-            false, .All, acc.dests,
+        fold_deferred_step(
+            mut acc, steps[idx], kind, probe, digests, pkgs, pkg_names, pkg_origins, frozen_origin,
         )
-        for ak in step_ret.ambiguous.to_vec_cloned() {
-            mark_deferred_ambiguous(mut acc, ak)
-        }
-        for name in step_ret.ext_names {
-            if step_ret.origins.get_cloned(canon_symbol_key(name)) is .Some(o) {
-                record_deferred_entry(mut acc, name, o, .External, step_ret.live_service_ops)
-            }
-        }
-        for name in step_ret.local_names {
-            if step_ret.origins.get_cloned(canon_symbol_key(name)) is .Some(o) {
-                record_deferred_entry(mut acc, name, o, .LocalMember, step_ret.live_service_ops)
-            }
-        }
         continue(idx)
     }
     acc
@@ -780,19 +871,22 @@ priv fn merge_deferred_retired(
     for rule in migration.rules {
         match rule {
             .Rename { from, origin, .. } => push_active_claim(mut claims, from, origin)
-            .Note { symbol, origin: .Some(.Workspace), .. } =>
-                push_active_claim(mut claims, symbol, .Some(.Workspace))
-            .Note { symbol, origin: .None, .. } =>
-                push_active_claim(mut claims, symbol, .None)
-            .Note { symbol, origin: .Some(.Blood), .. } => {
-                let _ = blood_notes.insert(canon_symbol_key(symbol))
+            .Note { symbol, origin, old_sig, .. } => {
+                match origin {
+                    .Some(.Workspace) | .None => push_active_claim(mut claims, symbol, origin)
+                    .Some(.Blood) => { let _ = blood_notes.insert(canon_symbol_key(symbol)) }
+                    .Some(.Std | .Git) => ()
+                }
+                if old_sig is .Some && (try rule.parse_old_sig()) is .Ok(.Some(sig)) {
+                    push_active_claim(mut claims, sig.symbol, origin)
+                }
             }
             .Replace { origin, old_sig: .Some(_), .. } => {
                 if (try rule.parse_old_sig()) is .Ok(.Some(sig)) {
                     push_active_claim(mut claims, sig.symbol, origin)
                 }
             }
-            .Note | .Replace | .Pass => ()
+            .Replace | .Pass => ()
         }
     }
     let DeferredRetired { origins, spellings, live_service_ops, .. } = move deferred
@@ -944,7 +1038,41 @@ priv fn push_file_notes_json(
 ) {
     if notes.len() == 0 { return }
     let offsets: Vec<u64> = [n.at ?? 0 for n in notes]
-    let lcs = blood.drive_core.byte_to_line_cols(text, offsets.view_of())
+    push_file_notes_with_offsets(mut out, path, text, notes, offsets.view_of(), fmt)
+}
+
+/// Emit `pf.notes` against the on-disk `disk_text`, unshifting active-segment offsets back through
+/// `pf.prior_passes` when earlier segments already edited `path`.
+priv fn push_planned_file_notes(
+    mut out: Vec<RewriteNoteJson>, path: str, disk_text: str,
+    pf: PlannedFile, fmt: blood.diag.RenderFormat,
+) {
+    if pf.notes.len() == 0 { return }
+    let layers_rev: Vec<Vec<blood.rewrite.SpanEdit>> =
+        if planned_file_has_edits_at(pf, .PreRename) {
+            collect_prior_layers_rev(pf, .PreRename)
+        } else { [] }
+    push_unshifted_file_notes(
+        mut out, path, disk_text, pf.notes.view_of(), layers_rev.view_of(), fmt,
+    )
+}
+
+priv fn push_unshifted_file_notes(
+    mut out: Vec<RewriteNoteJson>, path: str, disk_text: str,
+    notes: [blood.rewrite.Migration.Note],
+    layers_rev: [Vec<blood.rewrite.SpanEdit>], fmt: blood.diag.RenderFormat,
+) {
+    if notes.len() == 0 { return }
+    let offsets: Vec<u64> = [n.at ?? 0 for n in notes]
+    unshift_offsets_rev(layers_rev, mut offsets)
+    push_file_notes_with_offsets(mut out, path, disk_text, notes, offsets.view_of(), fmt)
+}
+
+priv fn push_file_notes_with_offsets(
+    mut out: Vec<RewriteNoteJson>, path: str, text: str,
+    notes: [blood.rewrite.Migration.Note], offsets: [u64], fmt: blood.diag.RenderFormat,
+) {
+    let lcs = blood.drive_core.byte_to_line_cols(text, offsets)
     let seen: std.BTreeSet<NoteLineKey> = std.BTreeSet.new()
     for i in 0..notes.len() {
         let n = notes[i]
@@ -1185,6 +1313,18 @@ priv fn to_blocked_json(path: str, text: str, at: Option<u64>, symbol: str, mess
     RewriteBlockedJson { path: path.clone(), line, col, symbol: sym, message: message.clone() }
 }
 
+priv fn to_blocked_json_at(
+    path: str, text: str, at: Option<u64>, symbol: str, message: str,
+    prior_disk: Map<str, PriorDiskLoc>,
+) -> RewriteBlockedJson {
+    if at is .Some(off) && prior_disk.get_view(path) is .Some(pd) {
+        let offs: Vec<u64> = [off]
+        unshift_offsets_rev(pd.layers_rev.view_of(), mut offs)
+        return to_blocked_json(path, pd.text, .Some(offs[0]), symbol, message)
+    }
+    to_blocked_json(path, text, at, symbol, message)
+}
+
 priv fn fault_offset(lf: blood.ingest.LocatedFault) -> Option<u64> {
     let has_span = lf.span.lo < lf.span.hi
     if lf.diags.len() > 0 && lf.diags[0].site is .Text { lo, hi } {
@@ -1214,7 +1354,7 @@ priv fn fault_to_blocked(
         }
         .None => .None
     }
-    to_blocked_json(path, unit.text, orig_off, "", msg)
+    to_blocked_json_at(path, unit.text, orig_off, "", msg, locs.prior_disk)
 }
 
 priv fn push_rule_blocker(
@@ -1225,7 +1365,9 @@ priv fn push_rule_blocker(
         if locs.decl_sites.get_cloned(th) is .Some((path, off)) {
             if locs.op_by_path.get_cloned(path) is .Some(oi) {
                 if ops[oi] is .Upsert { unit } {
-                    blocked.push(to_blocked_json(path, unit.text, .Some(off), symbol, message))
+                    blocked.push(to_blocked_json_at(
+                        path, unit.text, .Some(off), symbol, message, locs.prior_disk,
+                    ))
                     return
                 }
             }
@@ -1250,6 +1392,7 @@ priv fn finish_blocked_plan(
     move digests: std.BTreeMap<str, blood_core.ContentDigest>, ops: [blood.ingest.DeltaOp],
     drafts: Map<u64, blood.rewrite.Migration.FilePlan>, filters: [(str, str)],
     move blocked: Vec<RewriteBlockedJson>, fmt: blood.diag.RenderFormat,
+    prior_disk: Map<str, PriorDiskLoc>,
 ) -> RewritePlan {
     let notes: Vec<RewriteNoteJson> = []
     let keys: Vec<u64> = [k for k in drafts.keys_view()]
@@ -1258,7 +1401,14 @@ priv fn finish_blocked_plan(
         let .Upsert { unit } = ops[oi] else { continue }
         if !matches_any_filter(unit.path, filters) { continue }
         if drafts.get_view(oi) is .Some(fp) {
-            push_file_notes_json(mut notes, unit.path, unit.text, fp.notes.view_of(), fmt)
+            if prior_disk.get_view(unit.path) is .Some(pd) {
+                push_unshifted_file_notes(
+                    mut notes, unit.path, pd.text, fp.notes.view_of(),
+                    pd.layers_rev.view_of(), fmt,
+                )
+            } else {
+                push_file_notes_json(mut notes, unit.path, unit.text, fp.notes.view_of(), fmt)
+            }
         }
     }
     blocked.sort(); blocked.dedup()
@@ -1532,7 +1682,11 @@ priv fn verify_staged_plan(
                     blocked.push(to_blocked_json(unit.path, unit.text, .None, "", "rewritten edits did not settle after follow-up staging"))
                 }
             }
-            for b in fp.blocked { blocked.push(to_blocked_json(unit.path, unit.text, b.at, b.symbol, b.message)) }
+            for b in fp.blocked {
+                blocked.push(to_blocked_json_at(
+                    unit.path, unit.text, b.at, b.symbol, b.message, locs.prior_disk,
+                ))
+            }
             drafts.insert(oi, move fp)
         }
         if blocked.len() > 0 {
@@ -1553,25 +1707,74 @@ priv fn verify_staged_plan(
     }
 }
 
-/// Stage the already-discovered workspace in memory (no `.blood` store writes), scan matching
-/// local files once, and verify the spliced workspace via `QueryStd.stage` (re-staging and
-/// re-verifying once more only if edits change).
-priv fn build_rewrite_plan(
-    mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
-    migration_path: str, migration: blood.rewrite.Migration, exclude_id: Option<std.sys.FileId>,
-    filters: [(str, str)], fmt: blood.diag.RenderFormat,
-    retired_policy: RetiredPolicy = .Ignore,
-    identity_access: blood.host.CacheAccess = .ReadOnly,
-    release_opts: RewriteReleaseOptions = RewriteReleaseOptions {},
-) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
-    let lib = match load_rewrite_std(mut disk, root, identity_access) {
-        .Ok(v) => v
-        .Err(msg) => return .Err(rewrite_error("resolve_failed", msg, fmt, 1))
+@derive(Copy, Eq)
+priv enum UnboundStagePolicy { Fail, Defer }
+
+priv enum RenameSegmentOutcome {
+    Planned(RewritePlan)
+    DeferredUnbound
+}
+
+priv fn can_defer_unbound_stage(
+    policy: UnboundStagePolicy, faults: [blood.ingest.LocatedFault],
+) -> bool {
+    policy is .Defer && stage_reject_kind(faults, .Complete) is .UnboundOnly
+}
+
+priv struct RenamePlanOptions {
+    priv migration_path: str
+    priv fmt: blood.diag.RenderFormat
+    priv retired_policy: RetiredPolicy = .Ignore
+    priv exclude_id: Option<std.sys.FileId> = .None
+    priv digest_mode: DigestMode = .Seed
+    priv active_segment: Option<u64> = .None
+    priv unbound_stage: UnboundStagePolicy = .Fail
+    /// Reverse-ordered `.PreRename` edit layers keyed by paths in `prior_overrides`.
+    priv prior_layers: Map<str, Vec<Vec<blood.rewrite.SpanEdit>>> = Map.new()
+}
+
+priv fn sibling_segments_need_fallback(
+    segments: [RewriteSegment], active_segment: Option<u64>,
+) -> bool {
+    let .Some(active_idx) = active_segment else { return false }
+    for si in 0..segments.len() {
+        if si == active_idx { continue }
+        if segments[si].loaded is .Some(lm)
+            && (has_replace_stubs(lm.migration) || has_blood_rule(lm.migration))
+        {
+            return true
+        }
     }
-    build_rewrite_plan_with_std(
-        mut disk, root, move discovered, lib, migration_path, migration, exclude_id, filters, fmt,
-        retired_policy, release_opts,
-    )
+    false
+}
+
+priv fn segment_allow_absent_std(seg: RewriteSegment) -> bool {
+    match seg.retired_policy {
+        .OverlayExternal { allow_absent_std_dest, .. } => allow_absent_std_dest
+        .Ignore => false
+    }
+}
+
+/// Merge a newly planned `.Rename`/`.Note` segment into `rp` (whose prior segments have already
+/// been folded into `PlannedFile.prior_passes`).
+priv fn merge_rename_segment(mut rp: RewritePlan, move seg_rp: RewritePlan) {
+    let RewritePlan {
+        digests: _, files, blocked, notes, used_retired_overlay, retired_remaining, replace_hold: _,
+    } = move seg_rp
+    rp.notes.append_move(move notes)
+    if blocked.len() > 0 {
+        rp.files = std.BTreeMap.new()
+        rp.blocked = move blocked
+        return
+    }
+    while files.pop_first() is .Some((rel, spf)) {
+        let pf = rp.files.remove(rel) ?? PlannedFile {}
+        pf.edits = move spf.edits
+        pf.notes = move spf.notes
+        rp.files.insert(move rel, move pf)
+    }
+    rp.used_retired_overlay = used_retired_overlay
+    rp.retired_remaining = retired_remaining
 }
 
 /// Remove local files matching `exclude_id` (an in-workspace `RULES.blood`) from `program.files`.
@@ -1606,13 +1809,22 @@ priv fn rewrite_stage_error(
     rewrite_error("resolve_failed", msg, fmt, 1, [], .Multi)
 }
 
-priv fn build_rewrite_plan_with_std(
+/// Stage the already-discovered workspace in memory (no `.blood` store writes), optionally
+/// applying `prior_overrides` from earlier segments after verifying on-disk digests, scan matching
+/// local files once, and verify the spliced workspace via `QueryStd.stage` (re-staging and
+/// re-verifying once more only if edits change).
+priv fn build_rewrite_plan_for_segment(
     mut disk: blood.drive_core.Disk, root: str, move discovered: blood.drive_core.ToolDiscovery,
-    lib: QueryStd, migration_path: str, migration: blood.rewrite.Migration,
-    exclude_id: Option<std.sys.FileId>, filters: [(str, str)], fmt: blood.diag.RenderFormat,
-    retired_policy: RetiredPolicy = .Ignore,
+    lib: QueryStd, migration: blood.rewrite.Migration, filters: [(str, str)],
+    move plan_opts: RenamePlanOptions, prior_overrides: [Qv2Override],
+    expected_digests: std.BTreeMap<str, blood_core.ContentDigest>,
     release_opts: RewriteReleaseOptions = RewriteReleaseOptions {},
-) -> Result<RewritePlan, blood.diag.Rendered> needs { std.os.Libc } {
+    segments: [RewriteSegment] = [],
+) -> Result<RenameSegmentOutcome, blood.diag.Rendered> needs { std.os.Libc } {
+    let RenamePlanOptions {
+        migration_path, fmt, retired_policy, exclude_id, digest_mode, active_segment,
+        unbound_stage, prior_layers,
+    } = move plan_opts
     let hints_dir = release_opts.hints_dir
     let current_version = release_opts.current_version
     let program = move discovered.program
@@ -1639,17 +1851,34 @@ priv fn build_rewrite_plan_with_std(
             if mf.is_test { let _ = test_files.insert(mf.path.clone()) }
         }
     }
+    if digest_mode is .Verify {
+        if verify_local_digests(expected_digests, digests, fmt) is .Err(err) { return .Err(err) }
+    }
+    // Keep `digests` and `prior_disk` pinned to pre-override disk bytes while staging the spliced
+    // prior segments so blocked-segment coordinates unshift back to the untouched files.
+    let prior_disk: Map<str, PriorDiskLoc> = Map.new()
+    if prior_overrides.len() > 0 && prior_layers.len() > 0 {
+        for op in capture.delta.ops {
+            if op is .Upsert { unit } && prior_layers.remove(unit.path) is .Some(layers_rev) {
+                prior_disk.insert(unit.path.clone(), PriorDiskLoc {
+                    text: unit.text.clone(), layers_rev,
+                })
+            }
+        }
+    }
+    prepare_apply_overrides(mut capture, prior_overrides)
     let hint_cmd: RewriteHintCmd = if retired_policy is .OverlayExternal { .Omit } else { .Suggest }
     let has_stubs = has_replace_stubs(migration)
     let deferred_needs_fb = for step in release_opts.deferred {
         if has_blood_rule(step) || has_replace_stubs(step) { break true }
     } else { false }
+    let need_overlay_fb = retired_policy is .OverlayExternal && (
+        has_blood_rule(migration)
+            || deferred_needs_fb
+            || sibling_segments_need_fallback(segments, active_segment)
+    )
     let pre_fb: blood.ingest.StageMeta.Fallback =
-        if has_stubs || (retired_policy is .OverlayExternal && (has_blood_rule(migration) || deferred_needs_fb)) {
-            .Overlay {}
-        } else {
-            .Skip
-        }
+        if has_stubs || need_overlay_fb { .Overlay {} } else { .Skip }
     let pre_cand = try { lib.stage(capture.delta, .WhenClean, ingest_workers(), .Projection { fallback: pre_fb })? } catch {
         blood.drive_core.Corrupt { what, .. } => return .Err(rewrite_error("resolve_failed", "staging failed: $what", fmt, 1))
         blood.Unsupported { .. } => return .Err(rewrite_error("resolve_failed", "staging hit an unsupported construct", fmt, 1))
@@ -1659,7 +1888,7 @@ priv fn build_rewrite_plan_with_std(
     let overlay_cleared_fault = false
     let outside_faults: Vec<blood.ingest.LocatedFault> = []
     let orig_faults = std.mem.replace(mut pre_cand.faults, [])
-    // `stage_v3` stops before M2 (no projection metadata) on any M1 or derive-planning fault,
+    // `stage` stops before M2 (no projection metadata) on any M1 or derive-planning fault,
     // which overlays cannot fix; any M2-only fault set (including `UnboundName`, `NotBuiltYet`,
     // `TypeArgument`, and non-whole-file `Syntax`) may retry, and M2-only faults in local files
     // outside `--in` are held aside until `plan.local_moves` is known (M1 already finalized the
@@ -1679,6 +1908,9 @@ priv fn build_rewrite_plan_with_std(
             }
             let (in_scope, out_scope) = split_scoped_m2_faults(move orig_faults, digests, filters)
             if in_scope.len() > 0 {
+                if can_defer_unbound_stage(unbound_stage, in_scope.view_of()) {
+                    return .Ok(.DeferredUnbound)
+                }
                 return .Err(rewrite_stage_error(disk, move in_scope, capture.delta, fmt, hints_dir, current_version, hint_cmd))
             }
             outside_faults = move out_scope
@@ -1686,19 +1918,41 @@ priv fn build_rewrite_plan_with_std(
         .Some((allow_std, ret_scope)) => {
             // Also collect on fault-free stages: retired external companions on a surviving
             // nominal owner, shadowed calls, and receiver dot-calls stage without `UnboundName`.
+            let multi_active: Option<u64> = if ret_scope is .All && segments.len() > 1 {
+                active_segment
+            } else { .None }
+            let has_later = release_opts.deferred.len() > 0
+                || (multi_active is .Some(ai) && ai + 1 < segments.len())
+            let has_extra = ret_scope is .All && (has_later || multi_active is .Some)
             let absent_dests: std.BTreeSet<str> =
-                if ret_scope is .All && release_opts.deferred.len() > 0 && orig_faults.len() == 0 {
+                if ret_scope is .All && has_later && orig_faults.len() == 0 {
                     collect_absent_active_dests(migration, pre_cand)
                 } else {
                     std.BTreeSet.new()
                 }
-            if ret_scope is .All && release_opts.deferred.len() > 0
-                && (orig_faults.len() > 0 || absent_dests.len() > 0)
-            {
+            if has_extra && (orig_faults.len() > 0 || absent_dests.len() > 0) {
+                // Walk deferred `(eff_to, current_version]` steps and then later segments in
+                // reverse so chained intermediate `.Rename` destinations validate before this
+                // segment excludes absent-destination rules.
                 let def_ret = collect_deferred_retired(
                     release_opts.deferred.view_of(), pre_cand, digests, program.pkgs,
                     program.names, origins, frozen_origin,
                 )
+                if multi_active is .Some(active_idx) {
+                    let si = segments.len()
+                    while si > active_idx + 1 {
+                        si -= 1
+                        if segments[si].loaded is .Some(sib) {
+                            let kind = DeferredStepKind.Later {
+                                allow_absent_std_dest: segment_allow_absent_std(segments[si]),
+                            }
+                            fold_deferred_step(
+                                mut def_ret, sib.migration, kind, pre_cand, digests,
+                                program.pkgs, program.names, origins, frozen_origin,
+                            )
+                        }
+                    }
+                }
                 let ws_dests = collect_workspace_rename_dests(
                     migration, pre_cand, digests, program.pkgs, origins, frozen_origin,
                 )
@@ -1707,6 +1961,19 @@ priv fn build_rewrite_plan_with_std(
                     migration, pre_cand, digests, program.pkgs, program.names, origins,
                     frozen_origin, allow_std, ret_scope, def_ret.dests,
                 )
+                if orig_faults.len() > 0 && multi_active is .Some(active_idx) {
+                    for si in 0..active_idx {
+                        if segments[si].loaded is .Some(sib) {
+                            let kind = DeferredStepKind.Earlier {
+                                allow_absent_std_dest: segment_allow_absent_std(segments[si]),
+                            }
+                            fold_deferred_step(
+                                mut def_ret, sib.migration, kind, pre_cand, digests,
+                                program.pkgs, program.names, origins, frozen_origin,
+                            )
+                        }
+                    }
+                }
                 let merge_scope: DeferredMergeScope =
                     if orig_faults.len() > 0 { .All } else { .ActiveDestsOnly }
                 merge_deferred_retired(
@@ -1722,6 +1989,9 @@ priv fn build_rewrite_plan_with_std(
                 if retired.ext_names.len() == 0 && retired.local_names.len() == 0 {
                     let (in_scope, out_scope) = split_scoped_m2_faults(move orig_faults, digests, filters)
                     if in_scope.len() > 0 {
+                        if can_defer_unbound_stage(unbound_stage, in_scope.view_of()) {
+                            return .Ok(.DeferredUnbound)
+                        }
                         return .Err(rewrite_stage_error(disk, move in_scope, capture.delta, fmt, hints_dir, current_version, hint_cmd))
                     }
                     outside_faults = move out_scope
@@ -1745,6 +2015,11 @@ priv fn build_rewrite_plan_with_std(
                             // When retrying without `UnboundName`, keep the original staging faults
                             // so unrelated M2 errors are reported without overlay noise.
                             let shown = if had_unbound_in || orig_in.len() == 0 { move in_scope } else { move orig_in }
+                            if had_unbound_in
+                                && can_defer_unbound_stage(unbound_stage, shown.view_of())
+                            {
+                                return .Ok(.DeferredUnbound)
+                            }
                             return .Err(rewrite_stage_error(disk, move shown, capture.delta, fmt, hints_dir, current_version, hint_cmd))
                         }
                         overlay_cleared_fault = if !orig_in.is_empty() {
@@ -1841,7 +2116,12 @@ priv fn build_rewrite_plan_with_std(
     if outside_faults.len() > 0 && plan.local_moves.len() > 0 {
         return .Err(rewrite_stage_error(disk, move outside_faults, capture.delta, fmt, hints_dir, current_version, hint_cmd))
     }
-    if plan.is_empty() { return .Ok(RewritePlan { digests, files: std.BTreeMap.new(), blocked: [], notes: [], used_retired_overlay, retired_remaining: overlay_cleared_fault }) }
+    if plan.is_empty() {
+        return .Ok(.Planned(RewritePlan {
+            digests, files: std.BTreeMap.new(), blocked: [], notes: [],
+            used_retired_overlay, retired_remaining: overlay_cleared_fault,
+        }))
+    }
 
     let prior_outside_faults: Set<Vec<u8>> = Set.new()
     let faulted_outside: Set<str> = Set.new()
@@ -1894,15 +2174,23 @@ priv fn build_rewrite_plan_with_std(
         }
         for (th, off) in fp.decl_sites { decl_sites.insert(th, (unit.path.clone(), off)) }
         for th in fp.moved_decls { let _ = moved_decls.insert(th) }
-        for b in fp.blocked { blocked.push(to_blocked_json(unit.path, unit.text, b.at, b.symbol, b.message)) }
+        for b in fp.blocked {
+            blocked.push(to_blocked_json_at(
+                unit.path, unit.text, b.at, b.symbol, b.message, prior_disk,
+            ))
+        }
         if meta.scope is .ObserveOnly && fp.has_local_edit {
             let at: Option<u64> = if fp.edits.len() > 0 { .Some(fp.edits[0].lo) } else { .None }
-            blocked.push(to_blocked_json(unit.path, unit.text, at, "", "local rename touches a file outside `--in`; re-run without `--in`"))
+            let msg = "local rename touches a file outside `--in`; re-run without `--in`"
+            blocked.push(to_blocked_json_at(unit.path, unit.text, at, "", msg, prior_disk))
         }
         drafts.insert(oi, move fp)
     }
 
-    let locs = BlockerSites { migration_path: migration_path.clone(), local_owners, decl_sites, op_by_path, prior_outside_faults }
+    let locs = BlockerSites {
+        migration_path: migration_path.clone(), local_owners, decl_sites, op_by_path,
+        prior_outside_faults, prior_disk,
+    }
     for b in plan.blocked {
         push_rule_blocker(mut blocked, target_by_from.get_cloned(b.symbol), b.symbol, b.message, ops, locs)
     }
@@ -1927,7 +2215,11 @@ priv fn build_rewrite_plan_with_std(
             push_rule_blocker(mut blocked, .Some(mv.target), mv.from, "cannot rename to `${blood.print.escape_path(mv.to)}`: no editable source declaration was found", ops, locs)
         }
     }
-    if blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move blocked, fmt)) }
+    if blocked.len() > 0 {
+        return .Ok(.Planned(finish_blocked_plan(
+            move digests, ops, drafts, filters, move blocked, fmt, locs.prior_disk,
+        )))
+    }
 
     let post_blocked = match verify_staged_plan(
         lib, capture.delta, plan, scan_order.view_of(), mut drafts, locs, filters, fmt, mut session,
@@ -1936,7 +2228,11 @@ priv fn build_rewrite_plan_with_std(
         .Ok(b) => b
         .Err(err) => return .Err(err)
     }
-    if post_blocked.len() > 0 { return .Ok(finish_blocked_plan(move digests, ops, drafts, filters, move post_blocked, fmt)) }
+    if post_blocked.len() > 0 {
+        return .Ok(.Planned(finish_blocked_plan(
+            move digests, ops, drafts, filters, move post_blocked, fmt, locs.prior_disk,
+        )))
+    }
 
     let retired_remaining = false
     if retired_policy is .OverlayExternal { probe: .CheckRemaining, .. } || (has_stubs && overlay_cleared_fault) {
@@ -1974,7 +2270,9 @@ priv fn build_rewrite_plan_with_std(
             files.insert(unit.path.clone(), PlannedFile { edits: fp.edits, notes: fp.notes })
         }
     }
-    .Ok(RewritePlan { digests, files, blocked: [], notes: [], used_retired_overlay, retired_remaining })
+    .Ok(.Planned(RewritePlan {
+        digests, files, blocked: [], notes: [], used_retired_overlay, retired_remaining,
+    }))
 }
 
 /// Verify `text` still matches the staged content digest for `rel` and take its pre-planned

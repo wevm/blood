@@ -978,7 +978,10 @@ priv fn qv2_binary_archived(
     let target = try { blood.drive_core.Target.parse_or_host(prog.target)? } catch {
         blood.drive_core.TargetInvalid.Unrecognized { text } => fail HostRefusal { text: blood.drive_core.unrecognized_target_message(text) }
     }
-    let .Build { dev, kind, symbols, trap, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size, frame_pointer, tune_cpu, target_features, .. } = cmd else { fail HostRefusal { text: "expected a build request" } }
+    let .Build {
+        dev, kind, symbols, trap, rt_prefix, sanitizer, lto, pgo, opt, wasm_stack_size,
+        frame_pointer, tune_cpu, target_features, linker, ..
+    } = cmd else { fail HostRefusal { text: "expected a build request" } }
     let cc_path = try { blood.emit.cc_program_for_link(target, kind, sanitizer)? } catch {
         why => fail HostRefusal { text: blood.diag.render_fault(why, .Compact) }
     }
@@ -990,6 +993,11 @@ priv fn qv2_binary_archived(
     // Preflight both cold builds and warm link-only rebuilds before IR emission, object receipts,
     // or `wasm-ld` so a Clang lacking the `wasm32` backend is blamed up front.
     if target.is_wasm() && blood.drive_core.check_cc_supports_target(blood.drive_core.toolchain_cache_dir(), cc_path, target) is .Some(diag) {
+        fail HostRefusal { text: diag }
+    }
+    if blood.drive_core.link_select_preflight_build(
+        linker, target, kind, purpose, sanitizer, knobs,
+    ) is .Some(diag) {
         fail HostRefusal { text: diag }
     }
     let has_symbols = symbols.is_enabled()
@@ -1175,6 +1183,7 @@ priv fn qv2_binary_archived(
         debug_symbols: has_symbols, kind, export_symbols: export_symbols.clone(), native_exports,
         state_abi, rt_prefix: rt_prefix.clone(), thinlto_cache_dir: shared_thinlto,
         wasm_stack_size, knobs: plan_knobs, output_mode, header: plan_header, symbol_order,
+        linker,
     }
     let native_host_cache: Option<str> = if blood.emit.emit_receipt_oracle(cold_oracle) {
         .None

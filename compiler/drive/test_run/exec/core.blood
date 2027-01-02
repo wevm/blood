@@ -610,6 +610,7 @@ fn k2_direct_enabled_for(req: TestRequest, auto: blood.emit.AutoDevBackend, stri
 }
 
 fn k2_direct_enabled(req: TestRequest) -> bool needs { std.os.Libc } {
+    if !(blood.drive_core.linker_resolve(req.linker) is .Ok(.System)) { return false }
     k2_direct_enabled_for(
         req,
         blood.emit.dev_test_auto_backend(),
@@ -765,6 +766,7 @@ priv fn test_binary_link_plan(
     out_path: str,
     purpose: blood.drive_core.EmitPurpose,
     target: blood.drive_core.Target,
+    linker: Option<blood.drive_core.Linker> = .None,
 ) -> blood.drive_core.LinkPlan {
     blood.drive_core.LinkPlan {
         objects: move objects,
@@ -774,6 +776,7 @@ priv fn test_binary_link_plan(
         kind: .Executable,
         keep_syms: false,
         debug_symbols: target.obj_format() is .Elf,
+        linker,
     }
 }
 
@@ -851,7 +854,7 @@ priv fn k2_emit_cached_test_binary(mut disk: blood.drive_core.Disk, move closed:
     if result.compiled > 0 || obj_reused > 0 { blood.drive_core.record_reuse(mut prof, stage, obj_reused, result.compiled) }
     let _ = blood.drive_core.advance_excluding(mut prof, mut phase, .Link, result.cc_ns)
     let n_objs = link_objs.len()
-    let link = test_binary_link_plan(move link_objs, bin, purpose, parsed_target)
+    let link = test_binary_link_plan(move link_objs, bin, purpose, parsed_target, h.policy.linker)
     let profiling = k2_wants_slow_items(prof)
     let link_start: u64 = if profiling { blood.drive_core.clock_now_ns() } else { 0u64 }
     let want_proof = purpose is .Test && !sanitizer.is_enabled() && !cold && capture is .Record
@@ -1050,7 +1053,10 @@ fn k2_observe(mut disk: blood.drive_core.Disk, owner: blood.store_v2.Session, pi
         k2_verdicts_record_observed_native(mut h.verdicts, test_id, move link_obs)
     } else {
         let sel_fault: Option<blood.drive_core.Fault> = try {
-            blood.runner.selected_test_binary(mut disk, move closed, t, h.identity.emitter, native, sources, dir, bin, mut prof, mut phase)?
+            blood.runner.selected_test_binary(
+                mut disk, move closed, t, h.identity.emitter, native, sources, dir, bin, mut prof,
+                mut phase, h.policy.linker,
+            )?
             .None
         } catch {
             blood.emit.NativeFault.Cc { at, exit, stderr } => .Some(blood.emit.native_fault_to_fault(.Cc { at, exit, stderr }))
